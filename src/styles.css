@@ -2265,3 +2265,66 @@ mark.search-mark.current {
   font-size: 12px;
   color: var(--text-muted);
 }
+
+.runner-flow-add-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.runner-row[draggable='true'] {
+  cursor: grab;
+}
+
+.runner-row.drag-insert-before {
+  border-top: 2px solid var(--accent);
+}
+
+.runner-row.drag-insert-after {
+  border-bottom: 2px solid var(--accent);
+}
+
+.sb-root-drop-hint {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-dim);
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.sidebar-list.drag-over-root .sb-root-drop-hint {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.08);
+  color: var(--text);
+}
+
+.sb-flow-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.sb-flow-row:hover {
+  background: var(--bg-elev);
+}
+
+.sb-flow-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  flex-shrink: 0;
+}
+
+.sb-flow-row:hover .sb-flow-actions {
+  opacity: 1;
+}

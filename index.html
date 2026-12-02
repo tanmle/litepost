@@ -34,12 +34,14 @@
 
         <div class="sidebar-tabs">
           <button class="sidebar-tab active" data-sidebar-tab="saved">Saved <span id="saved-count" class="badge-count">0</span></button>
+          <button class="sidebar-tab" data-sidebar-tab="flows">Flows <span id="flows-count" class="badge-count">0</span></button>
           <button class="sidebar-tab" data-sidebar-tab="history">History <span id="history-count" class="badge-count">0</span></button>
         </div>
 
         <div class="sidebar-toolbar">
           <input id="sidebar-search" type="text" class="input-search" placeholder="Filter requests..." />
           <button id="btn-add-folder" class="btn-ghost btn-xs" title="New Folder">+ Folder</button>
+          <button id="btn-add-flow" class="btn-ghost btn-xs" title="New Run Flow" style="display: none;">+ Flow</button>
           <button id="btn-clear-sidebar" class="btn-ghost btn-xs" title="Clear History" style="display: none;">Clear</button>
         </div>
 
@@ -555,6 +557,10 @@
             <button id="runner-save-order" class="btn-secondary btn-sm" data-tip="Save custom step order for this folder">Save Order</button>
             <button id="runner-run-btn" class="btn-primary btn-sm">▶ Run All</button>
           </div>
+        </div>
+        <div id="runner-flow-add-bar" class="runner-flow-add-bar" style="display: none;">
+          <select id="runner-add-request-select" class="select-sm" style="flex: 1; min-width: 0;"></select>
+          <button id="runner-add-request-btn" class="btn-secondary btn-sm">+ Add Step</button>
         </div>
         <div id="runner-summary" class="runner-summary">Ready</div>
         <div class="runner-split">

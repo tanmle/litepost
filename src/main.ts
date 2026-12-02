@@ -19,6 +19,7 @@ import type {
   MultipartFieldRow,
   Project,
   RequestDraft,
+  RunFlow,
   WorkspaceData,
 } from './types';
 
@@ -85,7 +86,7 @@ let workspace: WorkspaceData = {
 const tabsByProject: Record<string, ProjectTabStore> = {};
 let currentDraft: RequestDraft = createEmptyDraft();
 let lastResponse: HttpResponsePayload | null = null;
-let sidebarTab: 'saved' | 'history' = 'saved';
+let sidebarTab: 'saved' | 'flows' | 'history' = 'saved';
 let activeReqTab: 'params' | 'headers' | 'body' | 'auth' | 'extract' = 'params';
 let activeResTab: 'body' | 'headers' | 'extracted' = 'body';
 let resViewMode: 'pretty' | 'raw' = 'pretty';
@@ -119,8 +120,10 @@ const btnNewEl = $<HTMLButtonElement>('btn-new-request');
 const sidebarListEl = $<HTMLDivElement>('sidebar-list');
 const sidebarSearchEl = $<HTMLInputElement>('sidebar-search');
 const btnAddFolderEl = $<HTMLButtonElement>('btn-add-folder');
+const btnAddFlowEl = $<HTMLButtonElement>('btn-add-flow');
 const btnClearSidebarEl = $<HTMLButtonElement>('btn-clear-sidebar');
 const savedCountEl = $<HTMLSpanElement>('saved-count');
+const flowsCountEl = $<HTMLSpanElement>('flows-count');
 const historyCountEl = $<HTMLSpanElement>('history-count');
 
 const paramsTableEl = $<HTMLDivElement>('params-table');
@@ -370,6 +373,12 @@ function renderRequestTabs(): void {
       }
     });
 
+    tabEl.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openTabContextMenu(tab.tabId, e.clientX, e.clientY);
+    });
+
     tabEl.addEventListener('dblclick', async (e) => {
       e.stopPropagation();
       const targetDraft = isActive ? currentDraft : tab.draft;
@@ -493,6 +502,74 @@ function closeTab(tabId: string): void {
   }
 
   forceCloseTab(tabId);
+}
+
+function closeTabsBatch(tabIds: string[]): void {
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  const idSet = new Set(tabIds);
+  const dirtyEntries: DirtyTabInfo[] = [];
+  const cleanIds: string[] = [];
+
+  store.tabs.forEach((tab) => {
+    if (!idSet.has(tab.tabId)) return;
+    const isActive = store.activeTabId === tab.tabId;
+    const draftToCheck = isActive ? collectCurrentDraft() : tab.draft;
+    if (isActive) tab.draft = draftToCheck;
+
+    if (isDraftDirty(draftToCheck, proj)) {
+      dirtyEntries.push({ proj, tab, draft: draftToCheck });
+    } else {
+      cleanIds.push(tab.tabId);
+    }
+  });
+
+  cleanIds.forEach((id) => forceCloseTab(id));
+
+  if (dirtyEntries.length === 1) {
+    openUnsavedModal(dirtyEntries, 'tab', dirtyEntries[0].tab.tabId);
+  } else if (dirtyEntries.length > 1) {
+    unsavedClosingTabIds = dirtyEntries.map((d) => d.tab.tabId);
+    openUnsavedModal(dirtyEntries, 'tabs');
+  }
+}
+
+function openTabContextMenu(tabId: string, clientX: number, clientY: number): void {
+  const store = getProjectTabStore();
+  sbContextMenuEl.innerHTML = '';
+
+  const addAction = (label: string, onClick: () => void, danger = false) => {
+    const btn = document.createElement('div');
+    btn.className = `ctx-item${danger ? ' danger' : ''}`;
+    btn.textContent = label;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      hideSidebarContextMenu();
+      onClick();
+    });
+    sbContextMenuEl.appendChild(btn);
+  };
+
+  addAction('Close Tab', () => closeTab(tabId));
+  if (store.tabs.length > 1) {
+    addAction('Close Other Tabs', () => {
+      closeTabsBatch(store.tabs.filter((t) => t.tabId !== tabId).map((t) => t.tabId));
+    });
+  }
+  addAction(
+    'Close All Tabs',
+    () => {
+      closeTabsBatch(store.tabs.map((t) => t.tabId));
+    },
+    true
+  );
+
+  sbContextMenuEl.style.display = 'block';
+  const rect = sbContextMenuEl.getBoundingClientRect();
+  const left = Math.min(clientX, window.innerWidth - rect.width - 8);
+  const top = Math.min(clientY, window.innerHeight - rect.height - 8);
+  sbContextMenuEl.style.left = `${Math.max(6, left)}px`;
+  sbContextMenuEl.style.top = `${Math.max(6, top)}px`;
 }
 
 function openDraftInTab(draft: RequestDraft): void {
@@ -1871,14 +1948,92 @@ function createSidebarItemRow(item: RequestDraft, proj: Project): HTMLDivElement
 
 function renderSidebar(): void {
   const proj = getActiveProject();
+  const flows = proj.flows || [];
   savedCountEl.textContent = String(proj.saved.length);
+  flowsCountEl.textContent = String(flows.length);
   historyCountEl.textContent = String(proj.history.length);
   btnAddFolderEl.style.display = sidebarTab === 'saved' ? 'inline-block' : 'none';
+  btnAddFlowEl.style.display = sidebarTab === 'flows' ? 'inline-block' : 'none';
   btnClearSidebarEl.style.display =
     sidebarTab === 'history' && proj.history.length > 0 ? 'inline-block' : 'none';
 
-  const list = sidebarTab === 'saved' ? proj.saved : proj.history;
   const query = sidebarSearchEl.value.trim().toLowerCase();
+  sidebarListEl.innerHTML = '';
+
+  if (sidebarTab === 'flows') {
+    const filteredFlows = query
+      ? flows.filter((f) => f.name.toLowerCase().includes(query))
+      : flows;
+    if (filteredFlows.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sidebar-empty';
+      empty.textContent = 'No flows yet. Click "+ Flow" to build a reusable request sequence.';
+      sidebarListEl.appendChild(empty);
+      return;
+    }
+    filteredFlows.forEach((flow) => {
+      const row = document.createElement('div');
+      row.className = 'sb-flow-row';
+
+      const icon = document.createElement('span');
+      icon.textContent = '⚡';
+      icon.style.fontSize = '12px';
+
+      const info = document.createElement('div');
+      info.className = 'sidebar-item-info';
+      const title = document.createElement('div');
+      title.className = 'sidebar-item-title';
+      title.textContent = flow.name;
+      const sub = document.createElement('div');
+      sub.className = 'sidebar-item-url';
+      sub.textContent = `${flow.requestIds.length} step${flow.requestIds.length === 1 ? '' : 's'}`;
+      info.append(title, sub);
+
+      const actions = document.createElement('span');
+      actions.className = 'sb-flow-actions';
+
+      const runBtn = document.createElement('button');
+      runBtn.className = 'btn-ghost btn-xs';
+      runBtn.textContent = '▶';
+      runBtn.setAttribute('data-tip', 'Open & Run Flow');
+      runBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openFlowRunner(flow.id);
+      });
+
+      const renameBtn = document.createElement('button');
+      renameBtn.className = 'btn-ghost btn-xs';
+      renameBtn.textContent = '✎';
+      renameBtn.title = 'Rename Flow';
+      renameBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const nextName = await openPromptModal('Rename Flow', flow.name, 'Flow name...');
+        if (!nextName || nextName === flow.name) return;
+        flow.name = nextName;
+        renderSidebar();
+        await persistWorkspace();
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'btn-ghost btn-xs';
+      delBtn.textContent = '×';
+      delBtn.title = 'Delete Flow';
+      delBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        proj.flows = (proj.flows || []).filter((f) => f.id !== flow.id);
+        renderSidebar();
+        await persistWorkspace();
+      });
+
+      actions.append(runBtn, renameBtn, delBtn);
+      row.append(icon, info, actions);
+      row.addEventListener('click', () => openFlowRunner(flow.id));
+      sidebarListEl.appendChild(row);
+    });
+    return;
+  }
+
+  const list = sidebarTab === 'saved' ? proj.saved : proj.history;
   const filtered = query
     ? list.filter(
         (item) =>
@@ -1888,8 +2043,6 @@ function renderSidebar(): void {
           (item.folder || '').toLowerCase().includes(query)
       )
     : list;
-
-  sidebarListEl.innerHTML = '';
 
   if (sidebarTab === 'history') {
     if (filtered.length === 0) {
@@ -2038,6 +2191,13 @@ function renderSidebar(): void {
   });
 
   rootItems.forEach((item) => sidebarListEl.appendChild(createSidebarItemRow(item, proj)));
+
+  if (sortedFolders.length > 0) {
+    const rootHint = document.createElement('div');
+    rootHint.className = 'sb-root-drop-hint';
+    rootHint.textContent = 'Drop here to move request out of folder';
+    sidebarListEl.appendChild(rootHint);
+  }
 }
 
 function jsonValueToEnvString(val: unknown): string {
@@ -3180,7 +3340,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-res-tab]').forEach((btn) => 
 
 document.querySelectorAll<HTMLButtonElement>('[data-sidebar-tab]').forEach((btn) => {
   btn.addEventListener('click', () => {
-    sidebarTab = btn.getAttribute('data-sidebar-tab') as 'saved' | 'history';
+    sidebarTab = btn.getAttribute('data-sidebar-tab') as 'saved' | 'flows' | 'history';
     document.querySelectorAll('[data-sidebar-tab]').forEach((b) => b.classList.toggle('active', b === btn));
     renderSidebar();
   });
@@ -3198,6 +3358,18 @@ btnAddFolderEl.addEventListener('click', async () => {
   }
   renderSidebar();
   await persistWorkspace();
+});
+
+btnAddFlowEl.addEventListener('click', async () => {
+  const flowName = await openPromptModal('New Run Flow', '', 'e.g. Checkout Flow');
+  if (!flowName) return;
+  const proj = getActiveProject();
+  if (!proj.flows) proj.flows = [];
+  const flow: RunFlow = { id: uid(), name: flowName, requestIds: [] };
+  proj.flows.push(flow);
+  renderSidebar();
+  await persistWorkspace();
+  openFlowRunner(flow.id);
 });
 
 sidebarListEl.addEventListener('dragover', (e) => {
@@ -4341,8 +4513,9 @@ function collectDirtyTabsAcrossProjects(): DirtyTabInfo[] {
   return dirty;
 }
 
-let unsavedModalMode: 'app' | 'tab' = 'app';
+let unsavedModalMode: 'app' | 'tab' | 'tabs' = 'app';
 let unsavedClosingTabId: string | null = null;
+let unsavedClosingTabIds: string[] = [];
 let unsavedDirtyQueue: DirtyTabInfo[] = [];
 
 function saveSingleTabDraft(proj: Project, tab: OpenTab, draft: RequestDraft): void {
@@ -4491,11 +4664,12 @@ function renderUnsavedList(): void {
 
 function openUnsavedModal(
   dirtyItems: DirtyTabInfo[],
-  mode: 'app' | 'tab' = 'app',
+  mode: 'app' | 'tab' | 'tabs' = 'app',
   closingTabId: string | null = null
 ): void {
   unsavedModalMode = mode;
   unsavedClosingTabId = closingTabId;
+  if (mode !== 'tabs') unsavedClosingTabIds = [];
   unsavedDirtyQueue = [...dirtyItems];
   renderUnsavedList();
   unsavedModalEl.style.display = 'flex';
@@ -4518,6 +4692,13 @@ $<HTMLButtonElement>('unsaved-discard-all').addEventListener('click', async () =
     forceCloseTab(closingId);
     return;
   }
+  if (unsavedModalMode === 'tabs') {
+    const ids = [...unsavedClosingTabIds];
+    unsavedClosingTabIds = [];
+    closeUnsavedModal();
+    ids.forEach((id) => forceCloseTab(id));
+    return;
+  }
 
   unsavedDirtyQueue.forEach(({ proj, tab }) => {
     discardSingleTabDraft(proj, tab);
@@ -4538,6 +4719,17 @@ $<HTMLButtonElement>('unsaved-save-all').addEventListener('click', async () => {
     closeUnsavedModal();
     renderSidebar();
     forceCloseTab(closingId);
+    return;
+  }
+  if (unsavedModalMode === 'tabs') {
+    const ids = [...unsavedClosingTabIds];
+    unsavedClosingTabIds = [];
+    unsavedDirtyQueue.forEach(({ proj, tab, draft }) => {
+      saveSingleTabDraft(proj, tab, draft);
+    });
+    closeUnsavedModal();
+    renderSidebar();
+    ids.forEach((id) => forceCloseTab(id));
     return;
   }
 
@@ -4588,10 +4780,16 @@ const runnerListEl = $<HTMLDivElement>('runner-list');
 const runnerDetailTitleEl = $<HTMLSpanElement>('runner-detail-title');
 const runnerOpenTabBtnEl = $<HTMLButtonElement>('runner-open-tab');
 const runnerDetailBodyEl = $<HTMLPreElement>('runner-detail-body');
+const runnerFlowAddBarEl = $<HTMLDivElement>('runner-flow-add-bar');
+const runnerAddRequestSelectEl = $<HTMLSelectElement>('runner-add-request-select');
+const runnerAddRequestBtnEl = $<HTMLButtonElement>('runner-add-request-btn');
 
+let runnerMode: 'folder' | 'flow' = 'folder';
 let runnerFolder = '';
+let runnerFlowId = '';
 let runnerSteps: RunnerStep[] = [];
 let runnerSelectedIndex = -1;
+let runnerDraggingIndex: number | null = null;
 let runnerIsRunning = false;
 let runnerAbort = false;
 
@@ -4690,7 +4888,10 @@ function renderRunnerList(): void {
   if (runnerSteps.length === 0) {
     const empty = document.createElement('div');
     empty.style.cssText = 'padding:24px; text-align:center; color:var(--text-muted); font-size:12px;';
-    empty.textContent = 'No saved requests in this folder.';
+    empty.textContent =
+      runnerMode === 'flow'
+        ? 'No steps yet. Pick a saved request above and click "+ Add Step".'
+        : 'No saved requests in this folder.';
     runnerListEl.appendChild(empty);
     return;
   }
@@ -4698,6 +4899,48 @@ function renderRunnerList(): void {
   runnerSteps.forEach((step, idx) => {
     const row = document.createElement('div');
     row.className = `runner-row${idx === runnerSelectedIndex ? ' selected' : ''}`;
+    if (!runnerIsRunning) {
+      row.draggable = true;
+      row.addEventListener('dragstart', (e) => {
+        runnerDraggingIndex = idx;
+        e.dataTransfer?.setData('text/plain', String(idx));
+      });
+      row.addEventListener('dragend', () => {
+        runnerDraggingIndex = null;
+        runnerListEl
+          .querySelectorAll('.drag-insert-before, .drag-insert-after')
+          .forEach((el) => el.classList.remove('drag-insert-before', 'drag-insert-after'));
+      });
+      row.addEventListener('dragover', (e) => {
+        if (runnerDraggingIndex === null || runnerDraggingIndex === idx) return;
+        e.preventDefault();
+        const rect = row.getBoundingClientRect();
+        const isBefore = e.clientY - rect.top < rect.height / 2;
+        row.classList.toggle('drag-insert-before', isBefore);
+        row.classList.toggle('drag-insert-after', !isBefore);
+      });
+      row.addEventListener('dragleave', () => {
+        row.classList.remove('drag-insert-before', 'drag-insert-after');
+      });
+      row.addEventListener('drop', (e) => {
+        e.preventDefault();
+        const insertBefore = row.classList.contains('drag-insert-before');
+        row.classList.remove('drag-insert-before', 'drag-insert-after');
+        if (runnerDraggingIndex === null || runnerDraggingIndex === idx) return;
+        const fromIdx = runnerDraggingIndex;
+        runnerDraggingIndex = null;
+        const selectedStep = runnerSteps[runnerSelectedIndex];
+        const [moved] = runnerSteps.splice(fromIdx, 1);
+        let targetIdx = fromIdx < idx ? idx - 1 : idx;
+        if (!insertBefore) targetIdx += 1;
+        targetIdx = Math.max(0, Math.min(runnerSteps.length, targetIdx));
+        runnerSteps.splice(targetIdx, 0, moved);
+        if (selectedStep) {
+          runnerSelectedIndex = runnerSteps.indexOf(selectedStep);
+        }
+        renderRunnerList();
+      });
+    }
     row.addEventListener('click', () => {
       runnerSelectedIndex = idx;
       renderRunnerList();
@@ -4751,6 +4994,25 @@ function renderRunnerList(): void {
       moveRunnerStep(idx, 1);
     });
     orderBtns.append(upBtn, downBtn);
+    if (runnerMode === 'flow') {
+      const remBtn = document.createElement('button');
+      remBtn.className = 'btn-ghost btn-xs text-red';
+      remBtn.textContent = '×';
+      remBtn.title = 'Remove step from flow';
+      remBtn.disabled = runnerIsRunning;
+      remBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        runnerSteps.splice(idx, 1);
+        if (runnerSelectedIndex >= runnerSteps.length) {
+          runnerSelectedIndex = runnerSteps.length - 1;
+        }
+        runnerRunBtnEl.disabled = runnerSteps.length === 0;
+        renderRunnerList();
+        renderRunnerSummary();
+        renderRunnerDetail();
+      });
+      orderBtns.appendChild(remBtn);
+    }
 
     const statusEl = document.createElement('span');
     statusEl.className = `runner-status ${step.status}`;
@@ -4769,11 +5031,33 @@ function renderRunnerList(): void {
   });
 }
 
+function populateFlowRequestSelect(proj: Project): void {
+  runnerAddRequestSelectEl.innerHTML = '';
+  if (proj.saved.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '(No saved requests in project)';
+    runnerAddRequestSelectEl.appendChild(opt);
+    runnerAddRequestBtnEl.disabled = true;
+    return;
+  }
+  runnerAddRequestBtnEl.disabled = false;
+  proj.saved.forEach((req) => {
+    const opt = document.createElement('option');
+    opt.value = req.id;
+    const prefix = req.folder ? `[${req.folder}] ` : '';
+    opt.textContent = `${req.method} · ${prefix}${req.name || req.url || 'Untitled Request'}`;
+    runnerAddRequestSelectEl.appendChild(opt);
+  });
+}
+
 function openFolderRunner(folderName: string): void {
   const proj = getActiveProject();
   const activeEnv = proj.environments.find((e) => e.id === proj.activeEnvId);
 
+  runnerMode = 'folder';
   runnerFolder = folderName;
+  runnerFlowId = '';
   runnerIsRunning = false;
   runnerAbort = false;
   runnerSteps = getOrderedFolderItems(proj, folderName).map((draft) => ({
@@ -4783,10 +5067,49 @@ function openFolderRunner(folderName: string): void {
   }));
   runnerSelectedIndex = runnerSteps.length > 0 ? 0 : -1;
 
+  runnerFlowAddBarEl.style.display = 'none';
   runnerFolderNameEl.textContent = `Runner: ${folderName}`;
   runnerEnvNameEl.textContent = activeEnv ? activeEnv.name : 'No Environment';
   runnerRunBtnEl.textContent = '▶ Run All';
   runnerRunBtnEl.disabled = runnerSteps.length === 0;
+  runnerSaveOrderBtnEl.textContent = 'Save Order';
+  runnerSaveOrderBtnEl.disabled = false;
+
+  renderRunnerList();
+  renderRunnerSummary();
+  renderRunnerDetail();
+  runnerModalEl.style.display = 'flex';
+}
+
+function openFlowRunner(flowId: string): void {
+  const proj = getActiveProject();
+  const flow = (proj.flows || []).find((f) => f.id === flowId);
+  if (!flow) return;
+  const activeEnv = proj.environments.find((e) => e.id === proj.activeEnvId);
+  const byId = new Map(proj.saved.map((item) => [item.id, item]));
+
+  runnerMode = 'flow';
+  runnerFlowId = flowId;
+  runnerFolder = '';
+  runnerIsRunning = false;
+  runnerAbort = false;
+  runnerSteps = flow.requestIds
+    .map((id) => byId.get(id))
+    .filter((d): d is RequestDraft => Boolean(d))
+    .map((draft) => ({
+      draft,
+      enabled: true,
+      status: 'pending',
+    }));
+  runnerSelectedIndex = runnerSteps.length > 0 ? 0 : -1;
+
+  populateFlowRequestSelect(proj);
+  runnerFlowAddBarEl.style.display = 'flex';
+  runnerFolderNameEl.textContent = `Flow: ${flow.name}`;
+  runnerEnvNameEl.textContent = activeEnv ? activeEnv.name : 'No Environment';
+  runnerRunBtnEl.textContent = '▶ Run All';
+  runnerRunBtnEl.disabled = runnerSteps.length === 0;
+  runnerSaveOrderBtnEl.textContent = 'Save Flow';
   runnerSaveOrderBtnEl.disabled = false;
 
   renderRunnerList();
@@ -4882,14 +5205,42 @@ $<HTMLButtonElement>('runner-done').addEventListener('click', closeRunnerModal);
 runnerRunBtnEl.addEventListener('click', () => {
   void runFolderSequence();
 });
+runnerAddRequestBtnEl.addEventListener('click', () => {
+  if (runnerIsRunning || runnerMode !== 'flow') return;
+  const reqId = runnerAddRequestSelectEl.value;
+  if (!reqId) return;
+  const proj = getActiveProject();
+  const draft = proj.saved.find((s) => s.id === reqId);
+  if (!draft) return;
+  runnerSteps.push({
+    draft,
+    enabled: true,
+    status: 'pending',
+  });
+  runnerSelectedIndex = runnerSteps.length - 1;
+  runnerRunBtnEl.disabled = false;
+  renderRunnerList();
+  renderRunnerSummary();
+  renderRunnerDetail();
+});
+
 runnerSaveOrderBtnEl.addEventListener('click', async () => {
   const proj = getActiveProject();
-  if (!proj.folderRunOrder) proj.folderRunOrder = {};
-  proj.folderRunOrder[runnerFolder] = runnerSteps.map((s) => s.draft.id);
+  if (runnerMode === 'flow') {
+    const flow = (proj.flows || []).find((f) => f.id === runnerFlowId);
+    if (flow) {
+      flow.requestIds = runnerSteps.map((s) => s.draft.id);
+      renderSidebar();
+    }
+  } else {
+    if (!proj.folderRunOrder) proj.folderRunOrder = {};
+    proj.folderRunOrder[runnerFolder] = runnerSteps.map((s) => s.draft.id);
+  }
   await persistWorkspace();
+  const prevLabel = runnerMode === 'flow' ? 'Save Flow' : 'Save Order';
   runnerSaveOrderBtnEl.textContent = 'Saved ✓';
   setTimeout(() => {
-    runnerSaveOrderBtnEl.textContent = 'Save Order';
+    runnerSaveOrderBtnEl.textContent = prevLabel;
   }, 1500);
 });
 runnerOpenTabBtnEl.addEventListener('click', () => {

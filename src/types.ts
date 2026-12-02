@@ -67,6 +67,12 @@ export interface EnvironmentConfig {
   variables: KeyValueRow[];
 }
 
+export interface RunFlow {
+  id: string;
+  name: string;
+  requestIds: string[];
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -75,6 +81,7 @@ export interface Project {
   folders?: string[];
   collapsedFolders?: string[];
   folderRunOrder?: Record<string, string[]>;
+  flows?: RunFlow[];
   openTabs?: RequestDraft[];
   activeTabIndex?: number;
   useCookies?: boolean;
