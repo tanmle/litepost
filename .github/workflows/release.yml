@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2.0 or v0.2.0). Leave empty to use package.json version.'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -41,11 +46,27 @@ jobs:
         run: |
           Copy-Item "src-tauri/target/release/litepost.exe" "src-tauri/target/release/LitePost-windows-x64-portable.exe"
 
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref }}"
+          $inputVer = "${{ inputs.version }}".Trim()
+          if ($ref.StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+          } elseif ($inputVer -ne "") {
+            $tag = if ($inputVer.StartsWith("v")) { $inputVer } else { "v$inputVer" }
+          } else {
+            $pkgVer = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+            $tag = "v$pkgVer"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', github.run_number) }}
-          name: LitePost ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v0.1.0-build.{0}', github.run_number) }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: LitePost ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
             src-tauri/target/release/LitePost-windows-x64-portable.exe
