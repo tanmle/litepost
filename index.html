@@ -531,14 +531,14 @@
       </div>
     </div>
 
-    <div id="runner-modal" class="modal-overlay" style="display: none;">
+    <div id="runner-modal" class="modal-backdrop" style="display: none;">
       <div class="modal-card modal-xl">
         <div class="modal-header">
           <div style="display:flex; align-items:center; gap:10px; min-width:0;">
-            <span class="modal-title" id="runner-folder-name">Folder Runner</span>
+            <h3 id="runner-folder-name" style="margin:0;">Folder Runner</h3>
             <span class="tag" id="runner-env-name">No Environment</span>
           </div>
-          <button id="runner-close" class="btn-icon" aria-label="Close">✕</button>
+          <button id="runner-close" class="btn-ghost btn-xs" aria-label="Close">×</button>
         </div>
         <div class="runner-toolbar">
           <div class="runner-opts">
@@ -562,7 +562,7 @@
           <div class="runner-detail">
             <div class="runner-detail-header">
               <span id="runner-detail-title" style="font-size:12px; font-weight:600; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Select a step to inspect response</span>
-              <button id="runner-open-tab" class="btn-ghost btn-sm hidden">Open in Tab</button>
+              <button id="runner-open-tab" class="btn-ghost btn-sm" style="display: none;">Open in Tab</button>
             </div>
             <pre id="runner-detail-body" class="code-viewer" style="flex:1; margin:0; border-radius:0; border:none;">Run the folder or click a completed step to view its response.</pre>
           </div>

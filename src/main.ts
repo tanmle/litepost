@@ -4632,14 +4632,14 @@ function renderRunnerDetail(): void {
   const step = runnerSteps[runnerSelectedIndex];
   if (!step) {
     runnerDetailTitleEl.textContent = 'Select a step to inspect response';
-    runnerOpenTabBtnEl.classList.add('hidden');
+    runnerOpenTabBtnEl.style.display = 'none';
     runnerDetailBodyEl.textContent = 'Run the folder or click a completed step to view its response.';
     return;
   }
 
   const label = step.draft.name || step.draft.url || 'Untitled Request';
   runnerDetailTitleEl.textContent = `${step.draft.method} ${label}`;
-  runnerOpenTabBtnEl.classList.remove('hidden');
+  runnerOpenTabBtnEl.style.display = 'inline-flex';
 
   if (step.status === 'pending') {
     runnerDetailBodyEl.textContent = 'Step has not run yet.';
