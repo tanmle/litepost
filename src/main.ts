@@ -1,0 +1,4527 @@
+import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  generateSnippet,
+  isCurlCommand,
+  parseCurlToDraft,
+  replaceMatchingEnvVars,
+  type SnippetFormat,
+} from './curl';
+import { parseOpenApiSpec } from './openapi';
+import type {
+  AuthConfig,
+  BodyConfig,
+  EnvironmentConfig,
+  ExtractRule,
+  HttpMethod,
+  HttpResponsePayload,
+  KeyValueRow,
+  MultipartFieldRow,
+  Project,
+  RequestDraft,
+  WorkspaceData,
+} from './types';
+
+function uid(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function createEmptyDraft(): RequestDraft {
+  return {
+    id: uid(),
+    name: '',
+    method: 'GET',
+    url: '',
+    params: [{ key: '', value: '', enabled: true }],
+    headers: [{ key: '', value: '', enabled: true }],
+    auth: { type: 'none' },
+    body: { type: 'none' },
+    extracts: [{ envVar: '', jsonPath: '', enabled: true }],
+    timeout_ms: 30_000,
+    updatedAt: Date.now(),
+  };
+}
+
+function createDefaultProject(name = 'Default Project'): Project {
+  const localEnv: EnvironmentConfig = {
+    id: uid(),
+    name: 'Local',
+    variables: [{ key: 'base_url', value: 'http://localhost:3000', enabled: true }],
+  };
+  return {
+    id: uid(),
+    name,
+    environments: [localEnv],
+    activeEnvId: null,
+    saved: [],
+    history: [],
+  };
+}
+
+interface ExtractedItem {
+  envVar: string;
+  jsonPath: string;
+  value: string;
+}
+
+interface OpenTab {
+  tabId: string;
+  draft: RequestDraft;
+  response: HttpResponsePayload | null;
+  error: string | null;
+  extractedVars: ExtractedItem[];
+  isSending: boolean;
+}
+
+interface ProjectTabStore {
+  tabs: OpenTab[];
+  activeTabId: string;
+}
+
+let workspace: WorkspaceData = {
+  activeProjectId: '',
+  projects: [],
+};
+const tabsByProject: Record<string, ProjectTabStore> = {};
+let currentDraft: RequestDraft = createEmptyDraft();
+let lastResponse: HttpResponsePayload | null = null;
+let sidebarTab: 'saved' | 'history' = 'saved';
+let activeReqTab: 'params' | 'headers' | 'body' | 'auth' | 'extract' = 'params';
+let activeResTab: 'body' | 'headers' | 'extracted' = 'body';
+let resViewMode: 'pretty' | 'raw' = 'pretty';
+let editingEnvId: string | null = null;
+
+// DOM helpers
+const $ = <T extends HTMLElement>(id: string): T => {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`Missing element #${id}`);
+  return el as T;
+};
+
+const projectSelectEl = $<HTMLSelectElement>('project-select');
+const btnAddProjectEl = $<HTMLButtonElement>('btn-add-project');
+const btnRenameProjectEl = $<HTMLButtonElement>('btn-rename-project');
+const btnDeleteProjectEl = $<HTMLButtonElement>('btn-delete-project');
+const btnExportProjectEl = $<HTMLButtonElement>('btn-export-project');
+const btnImportProjectEl = $<HTMLButtonElement>('btn-import-project');
+const importProjectFileEl = $<HTMLInputElement>('import-project-file');
+const envSelectEl = $<HTMLSelectElement>('env-select');
+const btnManageEnvEl = $<HTMLButtonElement>('btn-manage-env');
+
+const requestTabsBarEl = $<HTMLDivElement>('request-tabs-bar');
+const reqMethodEl = $<HTMLSelectElement>('req-method');
+const urlHighlightEl = $<HTMLPreElement>('url-highlight');
+const reqUrlEl = $<HTMLInputElement>('req-url');
+const reqTimeoutEl = $<HTMLInputElement>('req-timeout');
+const btnSendEl = $<HTMLButtonElement>('btn-send');
+const btnSaveEl = $<HTMLButtonElement>('btn-save');
+const btnNewEl = $<HTMLButtonElement>('btn-new-request');
+const sidebarListEl = $<HTMLDivElement>('sidebar-list');
+const sidebarSearchEl = $<HTMLInputElement>('sidebar-search');
+const btnAddFolderEl = $<HTMLButtonElement>('btn-add-folder');
+const btnClearSidebarEl = $<HTMLButtonElement>('btn-clear-sidebar');
+const savedCountEl = $<HTMLSpanElement>('saved-count');
+const historyCountEl = $<HTMLSpanElement>('history-count');
+
+const paramsTableEl = $<HTMLDivElement>('params-table');
+const headersTableEl = $<HTMLDivElement>('headers-table');
+const urlencodedTableEl = $<HTMLDivElement>('urlencoded-table');
+const extractTableEl = $<HTMLDivElement>('extract-table');
+const paramsCountEl = $<HTMLSpanElement>('params-count');
+const headersCountEl = $<HTMLSpanElement>('headers-count');
+const extractCountEl = $<HTMLSpanElement>('extract-count');
+const bodyIndicatorEl = $<HTMLSpanElement>('body-indicator');
+const authIndicatorEl = $<HTMLSpanElement>('auth-indicator');
+
+const bodyNoneMsgEl = $<HTMLDivElement>('body-none-msg');
+const bodyEditorWrapEl = $<HTMLDivElement>('body-editor-wrap');
+const bodyHighlightEl = $<HTMLPreElement>('body-highlight');
+const bodyEditorEl = $<HTMLTextAreaElement>('body-editor');
+const bodyUrlencodedWrapEl = $<HTMLDivElement>('body-urlencoded-wrap');
+const bodyMultipartWrapEl = $<HTMLDivElement>('body-multipart-wrap');
+const multipartTableEl = $<HTMLDivElement>('multipart-table');
+const rawContentTypeEl = $<HTMLInputElement>('raw-content-type');
+const btnFormatJsonEl = $<HTMLButtonElement>('btn-format-json');
+
+const authTypeEl = $<HTMLSelectElement>('auth-type');
+const authBearerFieldsEl = $<HTMLDivElement>('auth-bearer-fields');
+const authBearerHighlightEl = $<HTMLPreElement>('auth-bearer-highlight');
+const authBearerTokenEl = $<HTMLInputElement>('auth-bearer-token');
+const authBasicFieldsEl = $<HTMLDivElement>('auth-basic-fields');
+const authBasicUserHighlightEl = $<HTMLPreElement>('auth-basic-user-highlight');
+const authBasicUserEl = $<HTMLInputElement>('auth-basic-user');
+const authBasicPassEl = $<HTMLInputElement>('auth-basic-pass');
+
+const resMetaEl = $<HTMLDivElement>('res-meta');
+const resExtractedEl = $<HTMLSpanElement>('res-extracted');
+const resStatusEl = $<HTMLSpanElement>('res-status');
+const resTimeEl = $<HTMLSpanElement>('res-time');
+const resSizeEl = $<HTMLSpanElement>('res-size');
+const resHeadersCountEl = $<HTMLSpanElement>('res-headers-count');
+const resExtractedCountEl = $<HTMLSpanElement>('res-extracted-count');
+const resEmptyEl = $<HTMLDivElement>('res-empty');
+const resLoadingEl = $<HTMLDivElement>('res-loading');
+const resErrorEl = $<HTMLDivElement>('res-error');
+const resTabBodyEl = $<HTMLDivElement>('res-tab-body');
+const resTabHeadersEl = $<HTMLDivElement>('res-tab-headers');
+const resTabExtractedEl = $<HTMLDivElement>('res-tab-extracted');
+const resExtractedEmptyEl = $<HTMLDivElement>('res-extracted-empty');
+const resExtractedTableEl = $<HTMLTableElement>('res-extracted-table');
+const resExtractedTbodyEl = $<HTMLTableSectionElement>('res-extracted-tbody');
+const resJsonTreeEl = $<HTMLDivElement>('res-json-tree');
+const resDiffOutputEl = $<HTMLDivElement>('res-diff-output');
+const resBodyOutputEl = $<HTMLPreElement>('res-body-output');
+const resHeadersTbodyEl = $<HTMLTableSectionElement>('res-headers-tbody');
+const btnViewPrettyEl = $<HTMLButtonElement>('btn-view-pretty');
+const btnViewRawEl = $<HTMLButtonElement>('btn-view-raw');
+const btnExpandAllEl = $<HTMLButtonElement>('btn-expand-all');
+const btnCollapseAllEl = $<HTMLButtonElement>('btn-collapse-all');
+const btnResFindEl = $<HTMLButtonElement>('btn-res-find');
+const btnPinResEl = $<HTMLButtonElement>('btn-pin-res');
+const btnDiffResEl = $<HTMLButtonElement>('btn-diff-res');
+const btnSaveResEl = $<HTMLButtonElement>('btn-save-res');
+const resSearchBarEl = $<HTMLDivElement>('res-search-bar');
+const resSearchInputEl = $<HTMLInputElement>('res-search-input');
+const resSearchCountEl = $<HTMLSpanElement>('res-search-count');
+const btnCopyResEl = $<HTMLButtonElement>('btn-copy-res');
+
+const qeModalEl = $<HTMLDivElement>('quick-extract-modal');
+const qePathInputEl = $<HTMLInputElement>('qe-path-input');
+const qeValuePreviewEl = $<HTMLDivElement>('qe-value-preview');
+const qeVarInputEl = $<HTMLInputElement>('qe-var-input');
+const qeAddRuleCbEl = $<HTMLInputElement>('qe-add-rule-cb');
+
+// Modals
+const promptModalEl = $<HTMLDivElement>('prompt-modal');
+const promptModalTitleEl = $<HTMLHeadingElement>('prompt-modal-title');
+const promptModalInputEl = $<HTMLInputElement>('prompt-modal-input');
+const promptModalOkEl = $<HTMLButtonElement>('prompt-modal-ok');
+const promptModalCancelEl = $<HTMLButtonElement>('prompt-modal-cancel');
+const promptModalCloseEl = $<HTMLButtonElement>('prompt-modal-close');
+
+const envModalEl = $<HTMLDivElement>('env-modal');
+const envModalProjectNameEl = $<HTMLSpanElement>('env-modal-project-name');
+const envModalListEl = $<HTMLDivElement>('env-modal-list');
+const envEditorEmptyEl = $<HTMLDivElement>('env-editor-empty');
+const envEditorBodyEl = $<HTMLDivElement>('env-editor-body');
+const envNameInputEl = $<HTMLInputElement>('env-name-input');
+const envVarsTableEl = $<HTMLDivElement>('env-vars-table');
+const envTooltipEl = $<HTMLDivElement>('env-tooltip');
+const envAcPopupEl = $<HTMLDivElement>('env-ac-popup');
+
+const btnImportCurlEl = $<HTMLButtonElement>('btn-import-curl');
+const curlModalEl = $<HTMLDivElement>('curl-modal');
+const curlInputEl = $<HTMLTextAreaElement>('curl-input');
+const curlFilterCbEl = $<HTMLInputElement>('curl-filter-cb');
+const curlReplaceEnvCbEl = $<HTMLInputElement>('curl-replace-env-cb');
+const curlErrorEl = $<HTMLDivElement>('curl-error');
+
+const btnCodeSnippetEl = $<HTMLButtonElement>('btn-code-snippet');
+const btnReqOptionsEl = $<HTMLButtonElement>('btn-req-options');
+const optionsPopoverEl = $<HTMLDivElement>('options-popover');
+const optionsBadgeDotEl = $<HTMLSpanElement>('options-badge-dot');
+const btnCookiesEl = $<HTMLButtonElement>('btn-cookies');
+const btnClearCookiesEl = $<HTMLButtonElement>('btn-clear-cookies');
+const btnSslEl = $<HTMLButtonElement>('btn-ssl');
+const uiTooltipEl = $<HTMLDivElement>('ui-tooltip');
+const btnToggleLayoutEl = $<HTMLButtonElement>('btn-toggle-layout');
+const splitPanesEl = $<HTMLElement>('split-panes');
+const codeModalEl = $<HTMLDivElement>('code-modal');
+const codeOutputEl = $<HTMLPreElement>('code-output');
+const codeResolveCbEl = $<HTMLInputElement>('code-resolve-cb');
+const codeMaskSecretsCbEl = $<HTMLInputElement>('code-mask-secrets-cb');
+const codeCopyBtnEl = $<HTMLButtonElement>('code-modal-copy');
+
+const btnImportSwaggerEl = $<HTMLButtonElement>('btn-import-swagger');
+const swaggerModalEl = $<HTMLDivElement>('swagger-modal');
+const swaggerUrlInputEl = $<HTMLInputElement>('swagger-url-input');
+const swaggerFileInputEl = $<HTMLInputElement>('swagger-file-input');
+const swaggerJsonInputEl = $<HTMLTextAreaElement>('swagger-json-input');
+const swaggerNewProjectCbEl = $<HTMLInputElement>('swagger-new-project-cb');
+const swaggerErrorEl = $<HTMLDivElement>('swagger-error');
+const btnFetchSwaggerEl = $<HTMLButtonElement>('btn-fetch-swagger');
+
+const cmdModalEl = $<HTMLDivElement>('cmd-modal');
+const cmdInputEl = $<HTMLInputElement>('cmd-input');
+const cmdListEl = $<HTMLDivElement>('cmd-list');
+const sbContextMenuEl = $<HTMLDivElement>('sb-context-menu');
+
+const exportProjModalEl = $<HTMLDivElement>('export-proj-modal');
+const exportProjNameEl = $<HTMLElement>('export-proj-name');
+const exportIncludeEnvCbEl = $<HTMLInputElement>('export-include-env-cb');
+const exportIncludeSecretsCbEl = $<HTMLInputElement>('export-include-secrets-cb');
+
+const unsavedModalEl = $<HTMLDivElement>('unsaved-modal');
+const unsavedListEl = $<HTMLUListElement>('unsaved-list');
+
+function getProjectTabStore(projId = getActiveProject().id): ProjectTabStore {
+  let store = tabsByProject[projId];
+  if (!store || store.tabs.length === 0) {
+    const firstTab: OpenTab = {
+      tabId: uid(),
+      draft: createEmptyDraft(),
+      response: null,
+      error: null,
+      extractedVars: [],
+      isSending: false,
+    };
+    store = { tabs: [firstTab], activeTabId: firstTab.tabId };
+    tabsByProject[projId] = store;
+  }
+  return store;
+}
+
+function getActiveTab(): OpenTab {
+  const store = getProjectTabStore();
+  let tab = store.tabs.find((t) => t.tabId === store.activeTabId);
+  if (!tab) {
+    tab = store.tabs[0];
+    store.activeTabId = tab.tabId;
+  }
+  return tab;
+}
+
+function syncCurrentDraftToTab(): void {
+  const tab = getActiveTab();
+  tab.draft = collectCurrentDraft();
+}
+
+function draftContentSignature(d: RequestDraft): string {
+  return JSON.stringify({
+    name: d.name,
+    folder: d.folder || '',
+    method: d.method,
+    url: d.url,
+    params: d.params,
+    headers: d.headers,
+    auth: d.auth,
+    body: d.body,
+    extracts: d.extracts || [],
+    timeout_ms: d.timeout_ms,
+  });
+}
+
+function isDraftDirty(draft: RequestDraft, proj: Project): boolean {
+  const saved = proj.saved.find((s) => s.id === draft.id);
+  if (saved) {
+    return draftContentSignature(draft) !== draftContentSignature(saved);
+  }
+  return Boolean(
+    draft.url.trim() ||
+      (draft.body.type === 'json' && draft.body.content.trim()) ||
+      (draft.body.type === 'raw' && draft.body.content.trim())
+  );
+}
+
+let tabsPersistTimer: number | null = null;
+function scheduleWorkspacePersist(): void {
+  if (tabsPersistTimer !== null) {
+    window.clearTimeout(tabsPersistTimer);
+  }
+  tabsPersistTimer = window.setTimeout(() => {
+    tabsPersistTimer = null;
+    void persistWorkspace();
+  }, 600);
+}
+
+function renderRequestTabs(): void {
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  requestTabsBarEl.innerHTML = '';
+
+  store.tabs.forEach((tab) => {
+    const isActive = tab.tabId === store.activeTabId;
+    const draft = isActive ? currentDraft : tab.draft;
+
+    const tabEl = document.createElement('div');
+    tabEl.className = `req-tab${isActive ? ' active' : ''}`;
+    tabEl.title = draft.name || draft.url || 'New Request';
+
+    const methodSpan = document.createElement('span');
+    methodSpan.className = `req-tab-method method-${draft.method}`;
+    methodSpan.textContent = draft.method;
+
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'req-tab-title';
+    titleSpan.textContent = draft.name || draft.url || 'New Request';
+
+    tabEl.append(methodSpan, titleSpan);
+
+    if (isDraftDirty(draft, proj)) {
+      const dirtyDot = document.createElement('span');
+      dirtyDot.className = 'req-tab-dirty';
+      dirtyDot.textContent = '•';
+      dirtyDot.title = 'Unsaved changes';
+      tabEl.appendChild(dirtyDot);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'req-tab-close';
+    closeBtn.textContent = '×';
+    closeBtn.title = 'Close Tab (Ctrl+W)';
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeTab(tab.tabId);
+    });
+
+    tabEl.addEventListener('click', () => {
+      if (!isActive) {
+        switchToTab(tab.tabId);
+      }
+    });
+
+    tabEl.addEventListener('dblclick', async (e) => {
+      e.stopPropagation();
+      const targetDraft = isActive ? currentDraft : tab.draft;
+      const nextName = await openPromptModal(
+        'Rename Request',
+        targetDraft.name || targetDraft.url || '',
+        'Request name...'
+      );
+      if (!nextName) return;
+      targetDraft.name = nextName;
+      tab.draft.name = nextName;
+      const savedItem = proj.saved.find((s) => s.id === targetDraft.id);
+      if (savedItem) {
+        savedItem.name = nextName;
+      }
+      renderRequestTabs();
+      renderSidebar();
+      await persistWorkspace();
+    });
+
+    tabEl.appendChild(closeBtn);
+    requestTabsBarEl.appendChild(tabEl);
+  });
+
+  const addBtn = document.createElement('button');
+  addBtn.className = 'req-tab-add';
+  addBtn.textContent = '+';
+  addBtn.title = 'New Request Tab (Ctrl+N)';
+  addBtn.addEventListener('click', () => createNewTab());
+  requestTabsBarEl.appendChild(addBtn);
+}
+
+function switchToTab(tabId: string): void {
+  syncCurrentDraftToTab();
+  const store = getProjectTabStore();
+  const target = store.tabs.find((t) => t.tabId === tabId);
+  if (!target) return;
+  store.activeTabId = target.tabId;
+  lastResponse = target.response;
+  loadDraftIntoUi(target.draft);
+  renderResponse();
+  renderRequestTabs();
+}
+
+function createNewTab(initialDraft?: RequestDraft): void {
+  const store = getProjectTabStore();
+  if (store.tabs.length > 0) {
+    syncCurrentDraftToTab();
+  }
+  const newTab: OpenTab = {
+    tabId: uid(),
+    draft: initialDraft ? structuredClone(initialDraft) : createEmptyDraft(),
+    response: null,
+    error: null,
+    extractedVars: [],
+    isSending: false,
+  };
+  store.tabs.push(newTab);
+  store.activeTabId = newTab.tabId;
+  lastResponse = null;
+  loadDraftIntoUi(newTab.draft);
+  renderResponse();
+  renderRequestTabs();
+  if (!initialDraft) {
+    reqUrlEl.focus();
+  }
+}
+
+function forceCloseTab(tabId: string): void {
+  const store = getProjectTabStore();
+  const idx = store.tabs.findIndex((t) => t.tabId === tabId);
+  if (idx === -1) return;
+
+  if (store.tabs.length === 1) {
+    const fresh = createEmptyDraft();
+    store.tabs[0] = {
+      tabId: uid(),
+      draft: fresh,
+      response: null,
+      error: null,
+      extractedVars: [],
+      isSending: false,
+    };
+    store.activeTabId = store.tabs[0].tabId;
+    lastResponse = null;
+    loadDraftIntoUi(fresh);
+    renderResponse();
+    renderRequestTabs();
+    void persistWorkspace();
+    return;
+  }
+
+  const closingActive = store.activeTabId === tabId;
+  store.tabs.splice(idx, 1);
+  if (closingActive) {
+    const nextTab = store.tabs[Math.min(idx, store.tabs.length - 1)];
+    store.activeTabId = nextTab.tabId;
+    lastResponse = nextTab.response;
+    loadDraftIntoUi(nextTab.draft);
+    renderResponse();
+  }
+  renderRequestTabs();
+  void persistWorkspace();
+}
+
+function closeTab(tabId: string): void {
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  const tab = store.tabs.find((t) => t.tabId === tabId);
+  if (!tab) return;
+
+  const isActive = store.activeTabId === tabId;
+  const draftToCheck = isActive ? collectCurrentDraft() : tab.draft;
+  if (isActive) {
+    tab.draft = draftToCheck;
+  }
+
+  if (isDraftDirty(draftToCheck, proj)) {
+    openUnsavedModal([{ proj, tab, draft: draftToCheck }], 'tab', tabId);
+    return;
+  }
+
+  forceCloseTab(tabId);
+}
+
+function openDraftInTab(draft: RequestDraft): void {
+  const store = getProjectTabStore();
+  const existing = store.tabs.find((t) => t.draft.id === draft.id);
+  if (existing) {
+    switchToTab(existing.tabId);
+    return;
+  }
+
+  const active = getActiveTab();
+  const isBlank =
+    !currentDraft.url.trim() &&
+    !currentDraft.name.trim() &&
+    !active.response &&
+    !active.error;
+  if (isBlank) {
+    active.draft = structuredClone(draft);
+    active.response = null;
+    active.error = null;
+    active.extractedVars = [];
+    lastResponse = null;
+    loadDraftIntoUi(active.draft);
+    renderResponse();
+    renderRequestTabs();
+  } else {
+    createNewTab(draft);
+  }
+}
+
+function getActiveProject(): Project {
+  let proj = workspace.projects.find((p) => p.id === workspace.activeProjectId);
+  if (!proj) {
+    if (workspace.projects.length === 0) {
+      proj = createDefaultProject();
+      workspace.projects.push(proj);
+    } else {
+      proj = workspace.projects[0];
+    }
+    workspace.activeProjectId = proj.id;
+  }
+  return proj;
+}
+
+function getActiveEnvMap(): Record<string, string> {
+  const proj = getActiveProject();
+  if (!proj.activeEnvId) return {};
+  const env = proj.environments.find((e) => e.id === proj.activeEnvId);
+  if (!env) return {};
+  const map: Record<string, string> = {};
+  for (const row of env.variables) {
+    if (row.enabled && row.key.trim()) {
+      map[row.key.trim()] = row.value;
+    }
+  }
+  return map;
+}
+
+const DYNAMIC_VAR_DESCRIPTIONS: Record<string, string> = {
+  $uuid: 'Dynamic: Random UUID v4',
+  $timestamp: 'Dynamic: Unix timestamp (seconds)',
+  $isoTimestamp: 'Dynamic: ISO 8601 UTC timestamp',
+  $randomInt: 'Dynamic: Random integer (0–99999)',
+  $randomEmail: 'Dynamic: Random email address',
+};
+
+function resolveDynamicVar(key: string): string | null {
+  switch (key) {
+    case '$uuid':
+      return crypto.randomUUID();
+    case '$timestamp':
+      return String(Math.floor(Date.now() / 1000));
+    case '$isoTimestamp':
+      return new Date().toISOString();
+    case '$randomInt':
+      return String(Math.floor(Math.random() * 100000));
+    case '$randomEmail':
+      return `user_${Math.random().toString(36).slice(2, 8)}@example.com`;
+    default:
+      return null;
+  }
+}
+
+function resolveTemplate(text: string, envMap: Record<string, string>): string {
+  if (!text) return text;
+  return text.replace(/\{\{\s*([$a-zA-Z0-9_.-]+)\s*\}\}/g, (full, key: string) => {
+    const dyn = resolveDynamicVar(key);
+    if (dyn !== null) return dyn;
+    return Object.prototype.hasOwnProperty.call(envMap, key) ? envMap[key] : full;
+  });
+}
+
+function resolveKvRows(rows: KeyValueRow[], envMap: Record<string, string>): KeyValueRow[] {
+  return rows.map((r) => ({
+    key: resolveTemplate(r.key, envMap),
+    value: resolveTemplate(r.value, envMap),
+    enabled: r.enabled,
+  }));
+}
+
+function openPromptModal(title: string, initialValue: string, placeholder = ''): Promise<string | null> {
+  return new Promise((resolve) => {
+    promptModalTitleEl.textContent = title;
+    promptModalInputEl.value = initialValue;
+    promptModalInputEl.placeholder = placeholder;
+    promptModalEl.style.display = 'flex';
+    promptModalInputEl.focus();
+    promptModalInputEl.select();
+
+    const cleanup = (result: string | null) => {
+      promptModalEl.style.display = 'none';
+      promptModalOkEl.removeEventListener('click', onOk);
+      promptModalCancelEl.removeEventListener('click', onCancel);
+      promptModalCloseEl.removeEventListener('click', onCancel);
+      promptModalInputEl.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+
+    const onOk = () => {
+      const val = promptModalInputEl.value.trim();
+      cleanup(val || null);
+    };
+    const onCancel = () => cleanup(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        onOk();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onCancel();
+      }
+    };
+
+    promptModalOkEl.addEventListener('click', onOk);
+    promptModalCancelEl.addEventListener('click', onCancel);
+    promptModalCloseEl.addEventListener('click', onCancel);
+    promptModalInputEl.addEventListener('keydown', onKey);
+  });
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function highlightEnvVarsInHtml(escapedHtml: string): string {
+  const envMap = getActiveEnvMap();
+  return escapedHtml.replace(/\{\{\s*([$a-zA-Z0-9_.-]+)\s*\}\}/g, (full, key: string) => {
+    if (Object.prototype.hasOwnProperty.call(DYNAMIC_VAR_DESCRIPTIONS, key)) {
+      return `<span class="env-var-dyn" data-env-var="${escapeHtml(key)}">${full}</span>`;
+    }
+    const exists = Object.prototype.hasOwnProperty.call(envMap, key);
+    const cls = exists ? 'env-var-ok' : 'env-var-missing';
+    return `<span class="${cls}" data-env-var="${escapeHtml(key)}">${full}</span>`;
+  });
+}
+
+function isEnvVarSecret(varName: string): boolean {
+  const proj = getActiveProject();
+  if (!proj.activeEnvId) return false;
+  const env = proj.environments.find((e) => e.id === proj.activeEnvId);
+  if (!env) return false;
+  return env.variables.some(
+    (v) => v.enabled && v.key.trim() === varName && Boolean(v.isSecret)
+  );
+}
+
+function showEnvTooltip(varName: string, clientX: number, clientY: number): void {
+  const dynDesc = DYNAMIC_VAR_DESCRIPTIONS[varName];
+  const envMap = getActiveEnvMap();
+  const exists = Boolean(dynDesc) || Object.prototype.hasOwnProperty.call(envMap, varName);
+  const isSecret = !dynDesc && exists && isEnvVarSecret(varName);
+
+  envTooltipEl.innerHTML = '';
+  const keyEl = document.createElement('div');
+  keyEl.className = exists ? 'env-tooltip-key' : 'env-tooltip-key missing';
+  if (dynDesc) keyEl.style.color = '#c4b5fd';
+  keyEl.textContent = `{{${varName}}}`;
+
+  const valEl = document.createElement('div');
+  valEl.className = 'env-tooltip-val';
+  valEl.textContent = dynDesc
+    ? dynDesc
+    : isSecret
+    ? '•••••••• (secret)'
+    : exists
+    ? envMap[varName] || '(empty string)'
+    : 'Undefined in active environment';
+
+  const hintEl = document.createElement('div');
+  hintEl.className = 'env-tooltip-hint';
+  hintEl.textContent = dynDesc ? 'Generated automatically on Send' : 'Ctrl + Click to edit in Environment';
+
+  envTooltipEl.append(keyEl, valEl, hintEl);
+  envTooltipEl.style.display = 'block';
+
+  const pad = 12;
+  const rect = envTooltipEl.getBoundingClientRect();
+  const left = Math.min(clientX + pad, window.innerWidth - rect.width - 10);
+  const top =
+    clientY + rect.height + 16 > window.innerHeight
+      ? clientY - rect.height - 10
+      : clientY + 16;
+  envTooltipEl.style.left = `${Math.max(8, left)}px`;
+  envTooltipEl.style.top = `${Math.max(8, top)}px`;
+}
+
+function hideEnvTooltip(): void {
+  envTooltipEl.style.display = 'none';
+}
+
+function getEnvVarSpanAtPoint(overlayInput: HTMLElement, x: number, y: number): HTMLElement | null {
+  const prev = overlayInput.style.pointerEvents;
+  overlayInput.style.pointerEvents = 'none';
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  overlayInput.style.pointerEvents = prev;
+  if (!el) return null;
+  return el.closest('[data-env-var]') as HTMLElement | null;
+}
+
+interface AutocompleteState {
+  target: HTMLInputElement | HTMLTextAreaElement;
+  startIdx: number;
+  replaceEnd: number;
+  items: { key: string; value: string }[];
+  selectedIdx: number;
+  plainVarName?: boolean;
+}
+
+let acState: AutocompleteState | null = null;
+
+function hideAutocomplete(): void {
+  acState = null;
+  envAcPopupEl.style.display = 'none';
+}
+
+function getCaretCoordinates(
+  el: HTMLInputElement | HTMLTextAreaElement,
+  caretPos: number
+): { left: number; top: number } {
+  const rect = el.getBoundingClientRect();
+  if (el instanceof HTMLInputElement) {
+    return {
+      left: Math.min(rect.left + 8, window.innerWidth - 260),
+      top: rect.bottom + 4,
+    };
+  }
+
+  const cs = window.getComputedStyle(el);
+  const mirror = document.createElement('div');
+  mirror.style.position = 'fixed';
+  mirror.style.visibility = 'hidden';
+  mirror.style.pointerEvents = 'none';
+  mirror.style.whiteSpace = 'pre-wrap';
+  mirror.style.wordBreak = 'break-word';
+  mirror.style.width = `${el.clientWidth}px`;
+  mirror.style.fontFamily = cs.fontFamily;
+  mirror.style.fontSize = cs.fontSize;
+  mirror.style.lineHeight = cs.lineHeight;
+  mirror.style.padding = cs.padding;
+  mirror.style.border = cs.border;
+  mirror.style.boxSizing = cs.boxSizing;
+
+  mirror.textContent = el.value.slice(0, caretPos);
+  const marker = document.createElement('span');
+  marker.textContent = '\u200b';
+  mirror.appendChild(marker);
+  document.body.appendChild(mirror);
+
+  const markerRect = marker.getBoundingClientRect();
+  const mirrorRect = mirror.getBoundingClientRect();
+  document.body.removeChild(mirror);
+
+  const relX = markerRect.left - mirrorRect.left - el.scrollLeft;
+  const relY = markerRect.top - mirrorRect.top - el.scrollTop;
+  const lineH = parseFloat(cs.lineHeight) || 19;
+
+  return {
+    left: rect.left + Math.max(8, relX),
+    top: rect.top + Math.max(0, relY) + lineH + 4,
+  };
+}
+
+function applyAutocomplete(index: number): void {
+  if (!acState) return;
+  const item = acState.items[index];
+  if (!item) return;
+
+  const { target, startIdx, replaceEnd, plainVarName } = acState;
+  const inserted = plainVarName ? item.key : `{{${item.key}}}`;
+  const before = target.value.slice(0, startIdx);
+  const after = target.value.slice(replaceEnd);
+  target.value = `${before}${inserted}${after}`;
+
+  const nextPos = before.length + inserted.length;
+  target.focus();
+  target.setSelectionRange(nextPos, nextPos);
+  hideAutocomplete();
+
+  target.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function renderAutocomplete(): void {
+  if (!acState || acState.items.length === 0) {
+    hideAutocomplete();
+    return;
+  }
+
+  envAcPopupEl.innerHTML = '';
+  acState.items.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = `env-ac-item${idx === acState!.selectedIdx ? ' active' : ''}`;
+
+    const k = document.createElement('span');
+    k.className = 'env-ac-key';
+    k.textContent = item.key;
+
+    const v = document.createElement('span');
+    v.className = 'env-ac-val';
+    v.textContent = item.value || '(empty)';
+
+    row.append(k, v);
+    row.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      applyAutocomplete(idx);
+    });
+    envAcPopupEl.appendChild(row);
+  });
+
+  const pos = getCaretCoordinates(acState.target, acState.startIdx);
+  envAcPopupEl.style.display = 'block';
+  const popupRect = envAcPopupEl.getBoundingClientRect();
+  const left = Math.min(pos.left, window.innerWidth - popupRect.width - 10);
+  const top =
+    pos.top + popupRect.height > window.innerHeight - 10
+      ? Math.max(8, pos.top - popupRect.height - 28)
+      : pos.top;
+
+  envAcPopupEl.style.left = `${Math.max(8, left)}px`;
+  envAcPopupEl.style.top = `${top}px`;
+
+  const activeEl = envAcPopupEl.querySelector('.env-ac-item.active');
+  activeEl?.scrollIntoView({ block: 'nearest' });
+}
+
+function updateAutocomplete(target: HTMLInputElement | HTMLTextAreaElement): void {
+  const caret = target.selectionStart;
+  if (caret === null) {
+    hideAutocomplete();
+    return;
+  }
+
+  const textBefore = target.value.slice(0, caret);
+  const match = textBefore.match(/\{\{([$a-zA-Z0-9_.-]*)$/);
+  if (!match) {
+    hideAutocomplete();
+    return;
+  }
+
+  const envMap = getActiveEnvMap();
+  const prefix = match[1].toLowerCase();
+  const envItems = Object.entries(envMap)
+    .filter(([key]) => key.toLowerCase().includes(prefix))
+    .map(([key, value]) => ({ key, value }));
+  const dynItems = Object.entries(DYNAMIC_VAR_DESCRIPTIONS)
+    .filter(([key]) => key.toLowerCase().includes(prefix))
+    .map(([key, value]) => ({ key, value }));
+  const items = [...envItems, ...dynItems];
+
+  if (items.length === 0) {
+    hideAutocomplete();
+    return;
+  }
+
+  const startIdx = caret - match[0].length;
+  const textAfter = target.value.slice(caret);
+  const replaceEnd = textAfter.startsWith('}}') ? caret + 2 : caret;
+
+  acState = {
+    target,
+    startIdx,
+    replaceEnd,
+    items,
+    selectedIdx: 0,
+  };
+  renderAutocomplete();
+}
+
+function updatePlainVarAutocomplete(target: HTMLInputElement): void {
+  const envMap = getActiveEnvMap();
+  const query = target.value.trim().toLowerCase();
+  const items = Object.entries(envMap)
+    .filter(([key]) => !query || key.toLowerCase().includes(query))
+    .map(([key, value]) => ({ key, value }));
+
+  if (items.length === 0) {
+    hideAutocomplete();
+    return;
+  }
+
+  acState = {
+    target,
+    startIdx: 0,
+    replaceEnd: target.value.length,
+    items,
+    selectedIdx: 0,
+    plainVarName: true,
+  };
+  renderAutocomplete();
+}
+
+function attachPlainEnvAutocomplete(inputEl: HTMLInputElement): void {
+  inputEl.addEventListener('focus', () => updatePlainVarAutocomplete(inputEl));
+  inputEl.addEventListener('input', () => updatePlainVarAutocomplete(inputEl));
+  inputEl.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (acState?.target === inputEl) {
+        hideAutocomplete();
+      }
+    }, 120);
+  });
+  inputEl.addEventListener(
+    'keydown',
+    (e) => {
+      if (!acState || acState.target !== inputEl) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        acState.selectedIdx = (acState.selectedIdx + 1) % acState.items.length;
+        renderAutocomplete();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        acState.selectedIdx =
+          (acState.selectedIdx - 1 + acState.items.length) % acState.items.length;
+        renderAutocomplete();
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        applyAutocomplete(acState.selectedIdx);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        hideAutocomplete();
+      }
+    },
+    true
+  );
+}
+
+function attachEnvVarInteraction(inputEl: HTMLInputElement | HTMLTextAreaElement): void {
+  const el = inputEl as HTMLElement;
+  el.addEventListener('mousemove', (e) => {
+    const span = getEnvVarSpanAtPoint(el, e.clientX, e.clientY);
+    const varName = span?.getAttribute('data-env-var');
+    if (varName) {
+      showEnvTooltip(varName, e.clientX, e.clientY);
+      el.style.cursor = e.ctrlKey ? 'pointer' : 'text';
+    } else {
+      hideEnvTooltip();
+      el.style.cursor = 'text';
+    }
+  });
+
+  el.addEventListener('mouseleave', () => {
+    hideEnvTooltip();
+    el.style.cursor = 'text';
+  });
+
+  el.addEventListener('mousedown', (e) => {
+    if (!e.ctrlKey) return;
+    const span = getEnvVarSpanAtPoint(el, e.clientX, e.clientY);
+    const varName = span?.getAttribute('data-env-var');
+    if (varName) {
+      e.preventDefault();
+      hideEnvTooltip();
+      hideAutocomplete();
+      openEnvModal(varName);
+    }
+  });
+
+  el.addEventListener('input', () => {
+    updateAutocomplete(inputEl);
+  });
+
+  el.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (acState?.target === inputEl) {
+        hideAutocomplete();
+      }
+    }, 120);
+  });
+
+  el.addEventListener(
+    'keydown',
+    (e) => {
+      if (!acState || acState.target !== inputEl) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        acState.selectedIdx = (acState.selectedIdx + 1) % acState.items.length;
+        renderAutocomplete();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        acState.selectedIdx =
+          (acState.selectedIdx - 1 + acState.items.length) % acState.items.length;
+        renderAutocomplete();
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        applyAutocomplete(acState.selectedIdx);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        hideAutocomplete();
+      }
+    },
+    true
+  );
+}
+
+function highlightJson(jsonText: string): string {
+  const escaped = escapeHtml(jsonText);
+  const jsonColored = escaped.replace(
+    /(&quot;(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\&])*&quot;(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
+    (match) => {
+      if (match.startsWith('&quot;')) {
+        if (match.endsWith(':')) {
+          return `<span class="json-key">${match}</span>`;
+        }
+        return `<span class="json-str">${match}</span>`;
+      }
+      if (match === 'true' || match === 'false') {
+        return `<span class="json-bool">${match}</span>`;
+      }
+      if (match === 'null') {
+        return `<span class="json-null">${match}</span>`;
+      }
+      return `<span class="json-num">${match}</span>`;
+    }
+  );
+  return highlightEnvVarsInHtml(jsonColored);
+}
+
+async function persistWorkspace(): Promise<void> {
+  try {
+    if (workspace.projects.length > 0) {
+      const activeProj = getActiveProject();
+      if (tabsByProject[activeProj.id]) {
+        syncCurrentDraftToTab();
+      }
+      workspace.projects.forEach((p) => {
+        const store = tabsByProject[p.id];
+        if (store && store.tabs.length > 0) {
+          p.openTabs = store.tabs.map((t) => structuredClone(t.draft));
+          const activeIdx = store.tabs.findIndex((t) => t.tabId === store.activeTabId);
+          p.activeTabIndex = activeIdx >= 0 ? activeIdx : 0;
+        }
+      });
+    }
+    await invoke('save_workspace_data', { data: workspace });
+  } catch (err) {
+    console.error('Failed to save workspace:', err);
+  }
+}
+
+async function loadWorkspace(): Promise<void> {
+  try {
+    const data = await invoke<WorkspaceData>('load_workspace_data');
+    if (Array.isArray(data.projects) && data.projects.length > 0) {
+      workspace = {
+        activeProjectId: data.activeProjectId || data.projects[0].id,
+        projects: data.projects,
+      };
+    } else {
+      // Migrate legacy flat history/saved into Default Project
+      const def = createDefaultProject();
+      def.history = Array.isArray(data.history) ? data.history : [];
+      def.saved = Array.isArray(data.saved) ? data.saved : [];
+      workspace = {
+        activeProjectId: def.id,
+        projects: [def],
+      };
+    }
+  } catch (err) {
+    console.error('Failed to load workspace:', err);
+    const def = createDefaultProject();
+    workspace = { activeProjectId: def.id, projects: [def] };
+  }
+
+  // Restore open tabs per project
+  workspace.projects.forEach((p) => {
+    if (Array.isArray(p.openTabs) && p.openTabs.length > 0) {
+      const restoredTabs: OpenTab[] = p.openTabs.map((d) => ({
+        tabId: uid(),
+        draft: structuredClone(d),
+        response: null,
+        error: null,
+        extractedVars: [],
+        isSending: false,
+      }));
+      const idx = Math.max(0, Math.min(p.activeTabIndex || 0, restoredTabs.length - 1));
+      tabsByProject[p.id] = {
+        tabs: restoredTabs,
+        activeTabId: restoredTabs[idx].tabId,
+      };
+    }
+  });
+
+  const activeTab = getActiveTab();
+  lastResponse = activeTab.response;
+  loadDraftIntoUi(activeTab.draft);
+  renderProjectAndEnvSelectors();
+  renderRequestTabs();
+  renderResponse();
+}
+
+function renderProjectAndEnvSelectors(): void {
+  const activeProj = getActiveProject();
+
+  projectSelectEl.innerHTML = '';
+  workspace.projects.forEach((p) => {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = p.name;
+    opt.selected = p.id === activeProj.id;
+    projectSelectEl.appendChild(opt);
+  });
+  btnDeleteProjectEl.disabled = workspace.projects.length <= 1;
+
+  envSelectEl.innerHTML = '';
+  const noneOpt = document.createElement('option');
+  noneOpt.value = '';
+  noneOpt.textContent = 'No Environment';
+  noneOpt.selected = !activeProj.activeEnvId;
+  envSelectEl.appendChild(noneOpt);
+
+  activeProj.environments.forEach((env) => {
+    const opt = document.createElement('option');
+    opt.value = env.id;
+    opt.textContent = env.name;
+    opt.selected = env.id === activeProj.activeEnvId;
+    envSelectEl.appendChild(opt);
+  });
+
+  const cookiesOn = Boolean(activeProj.useCookies);
+  btnCookiesEl.textContent = cookiesOn ? 'Cookies: On' : 'Cookies: Off';
+  btnCookiesEl.classList.toggle('btn-cookies-on', cookiesOn);
+
+  const sslIgnored = Boolean(activeProj.ignoreSsl);
+  btnSslEl.textContent = sslIgnored ? 'SSL: Ignore' : 'SSL: On';
+  btnSslEl.classList.toggle('btn-ssl-ignore', sslIgnored);
+
+  optionsBadgeDotEl.style.display = cookiesOn || sslIgnored ? 'inline-block' : 'none';
+}
+
+function syncUrlToParams(): void {
+  const raw = reqUrlEl.value.trim();
+  const qIndex = raw.indexOf('?');
+  if (qIndex === -1) return;
+
+  const queryStr = raw.slice(qIndex + 1);
+  const searchParams = new URLSearchParams(queryStr);
+  const parsed: KeyValueRow[] = [];
+  searchParams.forEach((value, key) => {
+    parsed.push({ key, value, enabled: true });
+  });
+  if (parsed.length === 0) {
+    parsed.push({ key: '', value: '', enabled: true });
+  }
+  currentDraft.params = parsed;
+  renderKvTable(paramsTableEl, currentDraft.params, onParamsChanged);
+  updateIndicators();
+}
+
+function syncParamsToUrl(): void {
+  const raw = reqUrlEl.value;
+  const qIndex = raw.indexOf('?');
+  const base = qIndex === -1 ? raw : raw.slice(0, qIndex);
+  const active = currentDraft.params.filter((p) => p.enabled && p.key.trim() !== '');
+  if (active.length === 0) {
+    reqUrlEl.value = base;
+  } else {
+    const sp = new URLSearchParams();
+    for (const p of active) {
+      sp.append(p.key.trim(), p.value);
+    }
+    reqUrlEl.value = `${base}?${sp.toString()}`;
+  }
+  currentDraft.url = reqUrlEl.value;
+  syncUrlHighlight();
+}
+
+function onParamsChanged(): void {
+  syncParamsToUrl();
+  updateIndicators();
+}
+
+const COMMON_HEADER_KEYS = [
+  'Accept',
+  'Authorization',
+  'Cache-Control',
+  'Content-Type',
+  'Cookie',
+  'Origin',
+  'Pragma',
+  'Referer',
+  'User-Agent',
+  'X-Api-Key',
+  'X-Request-Id',
+  'X-Requested-With',
+];
+
+const COMMON_CONTENT_TYPES = [
+  'application/json',
+  'application/x-www-form-urlencoded',
+  'multipart/form-data',
+  'text/plain',
+  'text/html',
+  'application/xml',
+];
+
+function updateCustomListAutocomplete(
+  target: HTMLInputElement,
+  candidates: string[]
+): void {
+  if (/\{\{[^}]*$/.test(target.value.slice(0, target.selectionStart || 0))) {
+    return; // let {{var}} autocomplete handle it
+  }
+  const q = target.value.trim().toLowerCase();
+  const items = candidates
+    .filter((c) => !q || c.toLowerCase().includes(q))
+    .map((c) => ({ key: c, value: '' }));
+  if (items.length === 0 || (items.length === 1 && items[0].key.toLowerCase() === q)) {
+    hideAutocomplete();
+    return;
+  }
+  acState = {
+    target,
+    startIdx: 0,
+    replaceEnd: target.value.length,
+    items,
+    selectedIdx: 0,
+    plainVarName: true,
+  };
+  renderAutocomplete();
+}
+
+function createKvInputField(
+  initialValue: string,
+  placeholder: string,
+  highlightVars: boolean,
+  onInputVal: (val: string) => void,
+  getSuggestions?: () => string[]
+): HTMLElement {
+  if (!highlightVars) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = placeholder;
+    input.value = initialValue;
+    input.spellcheck = false;
+    input.addEventListener('input', () => onInputVal(input.value));
+    return input;
+  }
+
+  const wrap = document.createElement('div');
+  wrap.className = 'kv-hl-wrap';
+
+  const pre = document.createElement('pre');
+  pre.className = 'kv-hl-pre';
+  pre.setAttribute('aria-hidden', 'true');
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'kv-hl-input';
+  input.placeholder = placeholder;
+  input.value = initialValue;
+  input.spellcheck = false;
+
+  const sync = () => {
+    pre.innerHTML = highlightEnvVarsInHtml(escapeHtml(input.value));
+    pre.scrollLeft = input.scrollLeft;
+  };
+  sync();
+
+  input.addEventListener('input', () => {
+    onInputVal(input.value);
+    sync();
+    if (getSuggestions) {
+      const list = getSuggestions();
+      if (list.length > 0) updateCustomListAutocomplete(input, list);
+    }
+  });
+  if (getSuggestions) {
+    input.addEventListener('focus', () => {
+      const list = getSuggestions();
+      if (list.length > 0 && !input.value.trim()) {
+        updateCustomListAutocomplete(input, list);
+      }
+    });
+  }
+  input.addEventListener('scroll', () => {
+    pre.scrollLeft = input.scrollLeft;
+  });
+  attachEnvVarInteraction(input);
+
+  wrap.append(pre, input);
+  return wrap;
+}
+
+function renderKvTable(
+  container: HTMLElement,
+  rows: KeyValueRow[],
+  onChange: () => void,
+  keyPlaceholder = 'Key',
+  valPlaceholder = 'Value',
+  highlightVars = true
+): void {
+  const isHeadersTable = container === headersTableEl;
+  container.innerHTML = '';
+  rows.forEach((row, idx) => {
+    const rowEl = document.createElement('div');
+    rowEl.className = 'kv-row';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = row.enabled;
+    cb.addEventListener('change', () => {
+      row.enabled = cb.checked;
+      onChange();
+    });
+
+    const keyField = createKvInputField(
+      row.key,
+      keyPlaceholder,
+      highlightVars,
+      (val) => {
+        row.key = val;
+        onChange();
+      },
+      isHeadersTable ? () => COMMON_HEADER_KEYS : undefined
+    );
+
+    const valField = createKvInputField(
+      row.value,
+      valPlaceholder,
+      highlightVars,
+      (val) => {
+        row.value = val;
+        onChange();
+      },
+      isHeadersTable
+        ? () => (row.key.trim().toLowerCase() === 'content-type' ? COMMON_CONTENT_TYPES : [])
+        : undefined
+    );
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'kv-del';
+    delBtn.textContent = '×';
+    delBtn.title = 'Remove row';
+    delBtn.addEventListener('click', () => {
+      rows.splice(idx, 1);
+      if (rows.length === 0) {
+        rows.push({ key: '', value: '', enabled: true });
+      }
+      renderKvTable(container, rows, onChange, keyPlaceholder, valPlaceholder, highlightVars);
+      onChange();
+    });
+
+    rowEl.append(cb, keyField, valField, delBtn);
+    container.appendChild(rowEl);
+  });
+}
+
+function renderExtractTable(rules: ExtractRule[]): void {
+  extractTableEl.innerHTML = '';
+  rules.forEach((rule, idx) => {
+    const rowEl = document.createElement('div');
+    rowEl.className = 'kv-row';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = rule.enabled;
+    cb.addEventListener('change', () => {
+      rule.enabled = cb.checked;
+      updateIndicators();
+    });
+
+    const varInput = document.createElement('input');
+    varInput.type = 'text';
+    varInput.placeholder = 'Env Variable (e.g. token)';
+    varInput.value = rule.envVar;
+    varInput.spellcheck = false;
+    varInput.addEventListener('input', () => {
+      rule.envVar = varInput.value;
+      updateIndicators();
+    });
+    attachPlainEnvAutocomplete(varInput);
+
+    const pathInput = document.createElement('input');
+    pathInput.type = 'text';
+    pathInput.placeholder = 'JSON Path (e.g. data.token)';
+    pathInput.value = rule.jsonPath;
+    pathInput.spellcheck = false;
+    pathInput.addEventListener('input', () => {
+      rule.jsonPath = pathInput.value;
+      updateIndicators();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'kv-del';
+    delBtn.textContent = '×';
+    delBtn.title = 'Remove rule';
+    delBtn.addEventListener('click', () => {
+      rules.splice(idx, 1);
+      if (rules.length === 0) {
+        rules.push({ envVar: '', jsonPath: '', enabled: true });
+      }
+      renderExtractTable(rules);
+      updateIndicators();
+    });
+
+    rowEl.append(cb, varInput, pathInput, delBtn);
+    extractTableEl.appendChild(rowEl);
+  });
+}
+
+function extractByJsonPath(root: unknown, rawPath: string): unknown {
+  let path = rawPath.trim();
+  if (!path) return undefined;
+  if (path.startsWith('$.')) {
+    path = path.slice(2);
+  } else if (path.startsWith('$')) {
+    path = path.slice(1);
+  }
+  if (!path) return root;
+
+  // Convert bracket notation items[0].id or items["key"] into dot segments
+  const normalized = path
+    .replace(/\[(['"]?)([^\]]+?)\1\]/g, '.$2')
+    .replace(/^\.+/, '');
+  const segments = normalized.split('.').filter(Boolean);
+
+  let curr: unknown = root;
+  for (const seg of segments) {
+    if (curr === null || curr === undefined) return undefined;
+    if (Array.isArray(curr)) {
+      const idx = Number(seg);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= curr.length) return undefined;
+      curr = curr[idx];
+    } else if (typeof curr === 'object') {
+      const rec = curr as Record<string, unknown>;
+      if (!Object.prototype.hasOwnProperty.call(rec, seg)) return undefined;
+      curr = rec[seg];
+    } else {
+      return undefined;
+    }
+  }
+  return curr;
+}
+
+function applyResponseExtractions(
+  draft: RequestDraft,
+  res: HttpResponsePayload
+): ExtractedItem[] {
+  const rules = (draft.extracts || []).filter(
+    (r) => r.enabled && r.envVar.trim() && r.jsonPath.trim()
+  );
+  if (rules.length === 0) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.body);
+  } catch {
+    return [];
+  }
+
+  const proj = getActiveProject();
+  if (proj.environments.length === 0) {
+    const defEnv: EnvironmentConfig = {
+      id: uid(),
+      name: 'Local',
+      variables: [],
+    };
+    proj.environments.push(defEnv);
+    proj.activeEnvId = defEnv.id;
+  } else if (!proj.activeEnvId) {
+    proj.activeEnvId = proj.environments[0].id;
+  }
+
+  const targetEnv = proj.environments.find((e) => e.id === proj.activeEnvId);
+  if (!targetEnv) return [];
+
+  const updated: ExtractedItem[] = [];
+  for (const rule of rules) {
+    const varName = rule.envVar.trim();
+    const val = extractByJsonPath(parsed, rule.jsonPath);
+    if (val === undefined) continue;
+
+    const strVal =
+      val === null
+        ? 'null'
+        : typeof val === 'object'
+        ? JSON.stringify(val)
+        : String(val);
+
+    const existing = targetEnv.variables.find((v) => v.key.trim() === varName);
+    if (existing) {
+      existing.value = strVal;
+      existing.enabled = true;
+    } else {
+      const last = targetEnv.variables[targetEnv.variables.length - 1];
+      if (last && !last.key.trim() && !last.value) {
+        last.key = varName;
+        last.value = strVal;
+        last.enabled = true;
+      } else {
+        targetEnv.variables.push({ key: varName, value: strVal, enabled: true });
+      }
+    }
+    updated.push({ envVar: varName, jsonPath: rule.jsonPath.trim(), value: strVal });
+  }
+
+  if (updated.length > 0) {
+    renderProjectAndEnvSelectors();
+    refreshAllHighlights();
+    void persistWorkspace();
+  }
+  return updated;
+}
+
+function updateIndicators(): void {
+  const pCount = currentDraft.params.filter((p) => p.enabled && p.key.trim()).length;
+  const hCount = currentDraft.headers.filter((h) => h.enabled && h.key.trim()).length;
+  const eCount = (currentDraft.extracts || []).filter(
+    (r) => r.enabled && r.envVar.trim() && r.jsonPath.trim()
+  ).length;
+  paramsCountEl.textContent = pCount > 0 ? `(${pCount})` : '';
+  headersCountEl.textContent = hCount > 0 ? `(${hCount})` : '';
+  extractCountEl.textContent = eCount > 0 ? `(${eCount})` : '';
+  bodyIndicatorEl.style.display = currentDraft.body.type !== 'none' ? 'inline-block' : 'none';
+  authIndicatorEl.style.display = currentDraft.auth.type !== 'none' ? 'inline-block' : 'none';
+  if (workspace.projects.length > 0) {
+    renderRequestTabs();
+    scheduleWorkspacePersist();
+  }
+}
+
+function updateMethodSelectClass(): void {
+  reqMethodEl.className = `method-select method-${currentDraft.method}`;
+}
+
+function syncUrlHighlight(): void {
+  const raw = reqUrlEl.value;
+  urlHighlightEl.innerHTML = highlightEnvVarsInHtml(escapeHtml(raw));
+  urlHighlightEl.scrollLeft = reqUrlEl.scrollLeft;
+}
+
+function syncBodyHighlight(): void {
+  if (currentDraft.body.type === 'json' || currentDraft.body.type === 'raw') {
+    const raw = bodyEditorEl.value;
+    // Append trailing space when ending with newline so <pre> matches textarea height
+    const padded = raw.endsWith('\n') ? `${raw} ` : raw;
+    bodyHighlightEl.innerHTML =
+      currentDraft.body.type === 'json'
+        ? highlightJson(padded)
+        : highlightEnvVarsInHtml(escapeHtml(padded));
+    bodyHighlightEl.style.display = 'block';
+    bodyEditorEl.classList.add('is-highlighted');
+    bodyHighlightEl.scrollTop = bodyEditorEl.scrollTop;
+    bodyHighlightEl.scrollLeft = bodyEditorEl.scrollLeft;
+  } else {
+    bodyHighlightEl.innerHTML = '';
+    bodyHighlightEl.style.display = 'none';
+    bodyEditorEl.classList.remove('is-highlighted');
+  }
+}
+
+const multipartFileCache = new Map<string, number[]>();
+
+function renderMultipartTable(fields: MultipartFieldRow[]): void {
+  multipartTableEl.innerHTML = '';
+  fields.forEach((field, idx) => {
+    if (!field.id) field.id = uid();
+    const rowEl = document.createElement('div');
+    rowEl.className = 'mp-row';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = field.enabled;
+    cb.addEventListener('change', () => {
+      field.enabled = cb.checked;
+      updateIndicators();
+    });
+
+    const keyField = createKvInputField(field.key, 'Key', true, (val) => {
+      field.key = val;
+      updateIndicators();
+    });
+
+    const typeSelect = document.createElement('select');
+    typeSelect.className = 'mp-type-select';
+    typeSelect.innerHTML = `<option value="text">Text</option><option value="file">File</option>`;
+    typeSelect.value = field.fieldType;
+    typeSelect.addEventListener('change', () => {
+      field.fieldType = typeSelect.value as 'text' | 'file';
+      renderMultipartTable(fields);
+    });
+
+    let valControl: HTMLElement;
+    if (field.fieldType === 'file') {
+      const fileWrap = document.createElement('div');
+      fileWrap.className = 'mp-file-wrap';
+
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.style.display = 'none';
+
+      const pickBtn = document.createElement('button');
+      pickBtn.type = 'button';
+      pickBtn.className = 'btn-secondary btn-xs';
+      pickBtn.textContent = 'Choose';
+      pickBtn.addEventListener('click', () => fileInput.click());
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'mp-file-name';
+      const cached = multipartFileCache.get(field.id);
+      nameSpan.textContent =
+        field.fileName && cached
+          ? `${field.fileName} (${formatBytes(cached.length)})`
+          : field.fileName
+          ? `${field.fileName} (re-select file)`
+          : 'No file selected';
+
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        const buf = await file.arrayBuffer();
+        const bytes = Array.from(new Uint8Array(buf));
+        multipartFileCache.set(field.id, bytes);
+        field.fileName = file.name;
+        nameSpan.textContent = `${file.name} (${formatBytes(bytes.length)})`;
+      });
+
+      fileWrap.append(fileInput, pickBtn, nameSpan);
+      valControl = fileWrap;
+    } else {
+      valControl = createKvInputField(field.value, 'Value', true, (val) => {
+        field.value = val;
+        updateIndicators();
+      });
+    }
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'kv-del';
+    delBtn.textContent = '×';
+    delBtn.title = 'Remove field';
+    delBtn.addEventListener('click', () => {
+      multipartFileCache.delete(field.id);
+      fields.splice(idx, 1);
+      if (fields.length === 0) {
+        fields.push({ id: uid(), key: '', value: '', fieldType: 'text', enabled: true });
+      }
+      renderMultipartTable(fields);
+      updateIndicators();
+    });
+
+    rowEl.append(cb, keyField, typeSelect, valControl, delBtn);
+    multipartTableEl.appendChild(rowEl);
+  });
+}
+
+function renderBodySection(): void {
+  const b = currentDraft.body;
+  const radios = document.querySelectorAll<HTMLInputElement>('input[name="body-type"]');
+  radios.forEach((r) => {
+    r.checked = r.value === b.type;
+  });
+
+  bodyNoneMsgEl.style.display = b.type === 'none' ? 'block' : 'none';
+  bodyEditorWrapEl.style.display = b.type === 'json' || b.type === 'raw' ? 'block' : 'none';
+  bodyUrlencodedWrapEl.style.display = b.type === 'urlencoded' ? 'block' : 'none';
+  bodyMultipartWrapEl.style.display = b.type === 'multipart' ? 'block' : 'none';
+  btnFormatJsonEl.style.display = b.type === 'json' ? 'inline-block' : 'none';
+  rawContentTypeEl.style.display = b.type === 'raw' ? 'inline-block' : 'none';
+
+  if (b.type === 'json') {
+    bodyEditorEl.value = b.content;
+    bodyEditorEl.placeholder = '{\n  "key": "value"\n}';
+  } else if (b.type === 'raw') {
+    bodyEditorEl.value = b.content;
+    bodyEditorEl.placeholder = 'Raw request body...';
+    rawContentTypeEl.value = b.content_type;
+  } else if (b.type === 'urlencoded') {
+    renderKvTable(urlencodedTableEl, b.fields, updateIndicators);
+  } else if (b.type === 'multipart') {
+    renderMultipartTable(b.fields);
+  }
+  syncBodyHighlight();
+  updateIndicators();
+}
+
+function syncAuthHighlights(): void {
+  authBearerHighlightEl.innerHTML = highlightEnvVarsInHtml(escapeHtml(authBearerTokenEl.value));
+  authBearerHighlightEl.scrollLeft = authBearerTokenEl.scrollLeft;
+
+  authBasicUserHighlightEl.innerHTML = highlightEnvVarsInHtml(escapeHtml(authBasicUserEl.value));
+  authBasicUserHighlightEl.scrollLeft = authBasicUserEl.scrollLeft;
+
+  authBasicPassEl.classList.toggle('has-env-var', /\{\{.*?\}\}/.test(authBasicPassEl.value));
+}
+
+function renderAuthSection(): void {
+  const a = currentDraft.auth;
+  authTypeEl.value = a.type;
+  authBearerFieldsEl.style.display = a.type === 'bearer' ? 'flex' : 'none';
+  authBasicFieldsEl.style.display = a.type === 'basic' ? 'flex' : 'none';
+
+  if (a.type === 'bearer') {
+    authBearerTokenEl.value = a.token;
+  } else if (a.type === 'basic') {
+    authBasicUserEl.value = a.username;
+    authBasicPassEl.value = a.password;
+  }
+  syncAuthHighlights();
+  updateIndicators();
+}
+
+function loadDraftIntoUi(draft: RequestDraft): void {
+  currentDraft = structuredClone(draft);
+  reqMethodEl.value = currentDraft.method;
+  updateMethodSelectClass();
+  reqUrlEl.value = currentDraft.url;
+  syncUrlHighlight();
+  reqTimeoutEl.value = String(Math.round((currentDraft.timeout_ms || 30_000) / 1000));
+
+  if (currentDraft.params.length === 0) {
+    currentDraft.params.push({ key: '', value: '', enabled: true });
+  }
+  if (currentDraft.headers.length === 0) {
+    currentDraft.headers.push({ key: '', value: '', enabled: true });
+  }
+  if (!currentDraft.extracts || currentDraft.extracts.length === 0) {
+    currentDraft.extracts = [{ envVar: '', jsonPath: '', enabled: true }];
+  }
+
+  renderKvTable(paramsTableEl, currentDraft.params, onParamsChanged);
+  renderKvTable(headersTableEl, currentDraft.headers, updateIndicators);
+  renderBodySection();
+  renderAuthSection();
+  renderExtractTable(currentDraft.extracts);
+  renderSidebar();
+}
+
+let draggingSavedId: string | null = null;
+
+function createSidebarItemRow(item: RequestDraft, proj: Project): HTMLDivElement {
+  const row = document.createElement('div');
+  row.className = `sidebar-item${item.id === currentDraft.id ? ' active' : ''}`;
+  if (sidebarTab === 'saved') {
+    row.draggable = true;
+    row.addEventListener('dragstart', (e) => {
+      draggingSavedId = item.id;
+      e.dataTransfer?.setData('text/plain', item.id);
+    });
+    row.addEventListener('dragend', () => {
+      draggingSavedId = null;
+      document.querySelectorAll('.drag-over, .drag-over-root').forEach((el) => {
+        el.classList.remove('drag-over', 'drag-over-root');
+      });
+    });
+  }
+
+  const methodSpan = document.createElement('span');
+  methodSpan.className = `method-tag method-${item.method}`;
+  methodSpan.textContent = item.method;
+
+  const info = document.createElement('div');
+  info.className = 'sidebar-item-info';
+
+  const title = document.createElement('div');
+  title.className = 'sidebar-item-title';
+  title.textContent = item.name || item.url || 'Untitled Request';
+
+  const sub = document.createElement('div');
+  sub.className = 'sidebar-item-url';
+  sub.textContent = item.url || '(empty URL)';
+
+  info.append(title, sub);
+
+  const del = document.createElement('button');
+  del.className = 'sidebar-item-del';
+  del.textContent = '×';
+  del.title = 'Delete';
+  del.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (sidebarTab === 'saved') {
+      proj.saved = proj.saved.filter((x) => x.id !== item.id);
+    } else {
+      proj.history = proj.history.filter((x) => x.id !== item.id);
+    }
+    renderSidebar();
+    await persistWorkspace();
+  });
+
+  row.addEventListener('click', () => {
+    openDraftInTab(item);
+  });
+
+  row.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openSidebarContextMenu(item, proj, e.clientX, e.clientY);
+  });
+
+  row.append(methodSpan, info);
+
+  if (sidebarTab === 'history' && item.lastStatus !== undefined) {
+    const badge = document.createElement('span');
+    const s = item.lastStatus;
+    const cls = s >= 200 && s < 300 ? 'h-2xx' : s >= 300 && s < 400 ? 'h-3xx' : s >= 400 && s < 500 ? 'h-4xx' : 'h-5xx';
+    badge.className = `history-meta-badge ${cls}`;
+    badge.textContent =
+      item.lastDurationMs !== undefined ? `${s} · ${item.lastDurationMs}ms` : String(s);
+    row.appendChild(badge);
+  }
+
+  row.appendChild(del);
+  return row;
+}
+
+function renderSidebar(): void {
+  const proj = getActiveProject();
+  savedCountEl.textContent = String(proj.saved.length);
+  historyCountEl.textContent = String(proj.history.length);
+  btnAddFolderEl.style.display = sidebarTab === 'saved' ? 'inline-block' : 'none';
+  btnClearSidebarEl.style.display =
+    sidebarTab === 'history' && proj.history.length > 0 ? 'inline-block' : 'none';
+
+  const list = sidebarTab === 'saved' ? proj.saved : proj.history;
+  const query = sidebarSearchEl.value.trim().toLowerCase();
+  const filtered = query
+    ? list.filter(
+        (item) =>
+          item.url.toLowerCase().includes(query) ||
+          item.name.toLowerCase().includes(query) ||
+          item.method.toLowerCase().includes(query) ||
+          (item.folder || '').toLowerCase().includes(query)
+      )
+    : list;
+
+  sidebarListEl.innerHTML = '';
+
+  if (sidebarTab === 'history') {
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sidebar-empty';
+      empty.textContent = 'No request history in this project.';
+      sidebarListEl.appendChild(empty);
+      return;
+    }
+    filtered.forEach((item) => sidebarListEl.appendChild(createSidebarItemRow(item, proj)));
+    return;
+  }
+
+  // Saved tab with Folders
+  const folderNames = new Set<string>(proj.folders || []);
+  filtered.forEach((item) => {
+    if (item.folder) folderNames.add(item.folder);
+  });
+
+  const sortedFolders = Array.from(folderNames).sort((a, b) => a.localeCompare(b));
+  const collapsed = new Set<string>(proj.collapsedFolders || []);
+  const rootItems = filtered.filter((item) => !item.folder);
+
+  if (sortedFolders.length === 0 && rootItems.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'sidebar-empty';
+    empty.textContent = 'No saved requests in this project. Click Save (Ctrl+S).';
+    sidebarListEl.appendChild(empty);
+    return;
+  }
+
+  sortedFolders.forEach((folderName) => {
+    const itemsInFolder = filtered.filter((item) => item.folder === folderName);
+    if (query && itemsInFolder.length === 0) return;
+
+    const folderWrap = document.createElement('div');
+    folderWrap.className = 'sb-folder';
+
+    const isCollapsed = !query && collapsed.has(folderName);
+    const header = document.createElement('div');
+    header.className = 'sb-folder-header';
+
+    const arrow = document.createElement('span');
+    arrow.className = 'sb-folder-arrow';
+    arrow.textContent = isCollapsed ? '▶' : '▼';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'sb-folder-name';
+    nameEl.textContent = `${folderName} (${itemsInFolder.length})`;
+
+    const actions = document.createElement('span');
+    actions.className = 'sb-folder-actions';
+
+    const renameBtn = document.createElement('button');
+    renameBtn.className = 'btn-ghost btn-xs';
+    renameBtn.textContent = '✎';
+    renameBtn.title = 'Rename Folder';
+    renameBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const nextName = await openPromptModal('Rename Folder', folderName, 'Folder name...');
+      if (!nextName || nextName === folderName) return;
+      proj.folders = (proj.folders || []).map((f) => (f === folderName ? nextName : f));
+      if (!proj.folders.includes(nextName)) proj.folders.push(nextName);
+      proj.saved.forEach((item) => {
+        if (item.folder === folderName) item.folder = nextName;
+      });
+      if (proj.collapsedFolders) {
+        proj.collapsedFolders = proj.collapsedFolders.map((f) =>
+          f === folderName ? nextName : f
+        );
+      }
+      renderSidebar();
+      await persistWorkspace();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'btn-ghost btn-xs';
+    delBtn.textContent = '×';
+    delBtn.title = 'Delete Folder (keep requests)';
+    delBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      proj.folders = (proj.folders || []).filter((f) => f !== folderName);
+      proj.saved.forEach((item) => {
+        if (item.folder === folderName) delete item.folder;
+      });
+      renderSidebar();
+      await persistWorkspace();
+    });
+
+    actions.append(renameBtn, delBtn);
+    header.append(arrow, nameEl, actions);
+
+    header.addEventListener('click', async () => {
+      const set = new Set(proj.collapsedFolders || []);
+      if (set.has(folderName)) set.delete(folderName);
+      else set.add(folderName);
+      proj.collapsedFolders = Array.from(set);
+      renderSidebar();
+      await persistWorkspace();
+    });
+
+    // Drop target to move request into this folder
+    header.addEventListener('dragover', (e) => {
+      if (!draggingSavedId) return;
+      e.preventDefault();
+      header.classList.add('drag-over');
+    });
+    header.addEventListener('dragleave', () => {
+      header.classList.remove('drag-over');
+    });
+    header.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      header.classList.remove('drag-over');
+      if (!draggingSavedId) return;
+      const targetItem = proj.saved.find((x) => x.id === draggingSavedId);
+      if (targetItem) {
+        targetItem.folder = folderName;
+        if (currentDraft.id === targetItem.id) {
+          currentDraft.folder = folderName;
+        }
+        renderSidebar();
+        await persistWorkspace();
+      }
+    });
+
+    folderWrap.appendChild(header);
+
+    if (!isCollapsed && itemsInFolder.length > 0) {
+      const itemsWrap = document.createElement('div');
+      itemsWrap.className = 'sb-folder-items';
+      itemsInFolder.forEach((item) => itemsWrap.appendChild(createSidebarItemRow(item, proj)));
+      folderWrap.appendChild(itemsWrap);
+    }
+
+    sidebarListEl.appendChild(folderWrap);
+  });
+
+  rootItems.forEach((item) => sidebarListEl.appendChild(createSidebarItemRow(item, proj)));
+}
+
+function jsonValueToEnvString(val: unknown): string {
+  if (val === null) return 'null';
+  if (typeof val === 'object') return JSON.stringify(val);
+  return String(val);
+}
+
+function buildChildJsonPath(parentPath: string, keyOrIndex: string | number): string {
+  if (typeof keyOrIndex === 'number') {
+    return `${parentPath}[${keyOrIndex}]`;
+  }
+  const safeIdent = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(keyOrIndex);
+  if (!parentPath) {
+    return safeIdent ? keyOrIndex : `[${JSON.stringify(keyOrIndex)}]`;
+  }
+  return safeIdent
+    ? `${parentPath}.${keyOrIndex}`
+    : `${parentPath}[${JSON.stringify(keyOrIndex)}]`;
+}
+
+function suggestVarNameFromPath(jsonPath: string): string {
+  const cleaned = jsonPath.replace(/\[\d+\]/g, '');
+  const parts = cleaned.split('.').filter(Boolean);
+  const last = parts[parts.length - 1] || 'extracted_val';
+  return last.replace(/[^a-zA-Z0-9_.-]/g, '_') || 'extracted_val';
+}
+
+let qeCurrentValueStr = '';
+
+function openQuickExtractModal(jsonPath: string, rawVal: unknown): void {
+  qeCurrentValueStr = jsonValueToEnvString(rawVal);
+  qePathInputEl.value = jsonPath;
+  qeValuePreviewEl.textContent = qeCurrentValueStr || '(empty string)';
+  qeVarInputEl.value = suggestVarNameFromPath(jsonPath);
+  qeAddRuleCbEl.checked = true;
+  qeModalEl.style.display = 'flex';
+  qeVarInputEl.focus();
+  qeVarInputEl.select();
+}
+
+function closeQuickExtractModal(): void {
+  qeModalEl.style.display = 'none';
+  hideAutocomplete();
+}
+
+function saveQuickExtract(): void {
+  const varName = qeVarInputEl.value.trim();
+  const jsonPath = qePathInputEl.value.trim();
+  if (!varName) {
+    qeVarInputEl.focus();
+    return;
+  }
+
+  const proj = getActiveProject();
+  if (proj.environments.length === 0) {
+    const defEnv: EnvironmentConfig = { id: uid(), name: 'Local', variables: [] };
+    proj.environments.push(defEnv);
+    proj.activeEnvId = defEnv.id;
+  } else if (!proj.activeEnvId) {
+    proj.activeEnvId = proj.environments[0].id;
+  }
+
+  const targetEnv = proj.environments.find((e) => e.id === proj.activeEnvId);
+  if (targetEnv) {
+    const existing = targetEnv.variables.find((v) => v.key.trim() === varName);
+    if (existing) {
+      existing.value = qeCurrentValueStr;
+      existing.enabled = true;
+    } else {
+      const last = targetEnv.variables[targetEnv.variables.length - 1];
+      if (last && !last.key.trim() && !last.value) {
+        last.key = varName;
+        last.value = qeCurrentValueStr;
+        last.enabled = true;
+      } else {
+        targetEnv.variables.push({ key: varName, value: qeCurrentValueStr, enabled: true });
+      }
+    }
+  }
+
+  if (qeAddRuleCbEl.checked && jsonPath) {
+    if (!currentDraft.extracts) {
+      currentDraft.extracts = [];
+    }
+    const existingRule = currentDraft.extracts.find((r) => r.envVar.trim() === varName);
+    if (existingRule) {
+      existingRule.jsonPath = jsonPath;
+      existingRule.enabled = true;
+    } else {
+      const lastRule = currentDraft.extracts[currentDraft.extracts.length - 1];
+      if (lastRule && !lastRule.envVar.trim() && !lastRule.jsonPath.trim()) {
+        lastRule.envVar = varName;
+        lastRule.jsonPath = jsonPath;
+        lastRule.enabled = true;
+      } else {
+        currentDraft.extracts.push({ envVar: varName, jsonPath, enabled: true });
+      }
+    }
+    renderExtractTable(currentDraft.extracts);
+    updateIndicators();
+  }
+
+  const activeTab = getActiveTab();
+  const prevIdx = activeTab.extractedVars.findIndex((x) => x.envVar === varName);
+  const item: ExtractedItem = { envVar: varName, jsonPath, value: qeCurrentValueStr };
+  if (prevIdx >= 0) {
+    activeTab.extractedVars[prevIdx] = item;
+  } else {
+    activeTab.extractedVars.push(item);
+  }
+
+  renderProjectAndEnvSelectors();
+  refreshAllHighlights();
+  renderResponse();
+  void persistWorkspace();
+  closeQuickExtractModal();
+}
+
+function createTreeActions(jsonPath: string, val: unknown): HTMLElement {
+  const actions = document.createElement('span');
+  actions.className = 'jt-actions';
+
+  const envBtn = document.createElement('button');
+  envBtn.className = 'jt-act-btn primary';
+  envBtn.textContent = '+ Env';
+  envBtn.title = `Extract ${jsonPath || '$'} to Env variable`;
+  envBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openQuickExtractModal(jsonPath, val);
+  });
+
+  const pathBtn = document.createElement('button');
+  pathBtn.className = 'jt-act-btn';
+  pathBtn.textContent = 'Path';
+  pathBtn.title = `Copy path: ${jsonPath || '$'}`;
+  pathBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    await navigator.clipboard.writeText(jsonPath || '$');
+    pathBtn.textContent = 'Copied!';
+    setTimeout(() => {
+      pathBtn.textContent = 'Path';
+    }, 900);
+  });
+
+  actions.append(envBtn, pathBtn);
+  return actions;
+}
+
+function createPrimitiveValueSpan(val: unknown): HTMLSpanElement {
+  const span = document.createElement('span');
+  if (typeof val === 'string') {
+    span.className = 'json-str';
+    span.textContent = JSON.stringify(val);
+  } else if (typeof val === 'number') {
+    span.className = 'json-num';
+    span.textContent = String(val);
+  } else if (typeof val === 'boolean') {
+    span.className = 'json-bool';
+    span.textContent = String(val);
+  } else {
+    span.className = 'json-null';
+    span.textContent = 'null';
+  }
+  return span;
+}
+
+function renderJsonTreeNode(
+  val: unknown,
+  keyLabel: string | null,
+  jsonPath: string,
+  hasTrailingComma: boolean
+): HTMLElement {
+  const node = document.createElement('div');
+  node.className = 'jt-node';
+
+  const isArray = Array.isArray(val);
+  const isObject = val !== null && typeof val === 'object' && !isArray;
+
+  if (!isArray && !isObject) {
+    const line = document.createElement('div');
+    line.className = 'jt-line';
+
+    const spacer = document.createElement('span');
+    spacer.className = 'jt-spacer';
+
+    const content = document.createElement('span');
+    content.className = 'jt-content';
+    if (keyLabel !== null) {
+      const keySpan = document.createElement('span');
+      keySpan.className = 'json-key';
+      keySpan.textContent = `${JSON.stringify(keyLabel)}: `;
+      content.appendChild(keySpan);
+    }
+    content.appendChild(createPrimitiveValueSpan(val));
+    if (hasTrailingComma) {
+      content.appendChild(document.createTextNode(','));
+    }
+
+    line.append(spacer, content);
+    if (jsonPath) {
+      line.appendChild(createTreeActions(jsonPath, val));
+    }
+    node.appendChild(line);
+    return node;
+  }
+
+  const entries: [string | number, unknown][] = isArray
+    ? (val as unknown[]).map((v, i) => [i, v])
+    : Object.entries(val as Record<string, unknown>);
+  const openChar = isArray ? '[' : '{';
+  const closeChar = isArray ? ']' : '}';
+
+  if (entries.length === 0) {
+    const line = document.createElement('div');
+    line.className = 'jt-line';
+    const spacer = document.createElement('span');
+    spacer.className = 'jt-spacer';
+    const content = document.createElement('span');
+    content.className = 'jt-content';
+    if (keyLabel !== null) {
+      const keySpan = document.createElement('span');
+      keySpan.className = 'json-key';
+      keySpan.textContent = `${JSON.stringify(keyLabel)}: `;
+      content.appendChild(keySpan);
+    }
+    content.appendChild(document.createTextNode(`${openChar}${closeChar}${hasTrailingComma ? ',' : ''}`));
+    line.append(spacer, content);
+    if (jsonPath) {
+      line.appendChild(createTreeActions(jsonPath, val));
+    }
+    node.appendChild(line);
+    return node;
+  }
+
+  const headerLine = document.createElement('div');
+  headerLine.className = 'jt-line';
+
+  const toggleBtn = document.createElement('button');
+  toggleBtn.className = 'jt-toggle';
+  toggleBtn.textContent = '▼';
+
+  const content = document.createElement('span');
+  content.className = 'jt-content';
+  if (keyLabel !== null) {
+    const keySpan = document.createElement('span');
+    keySpan.className = 'json-key';
+    keySpan.textContent = `${JSON.stringify(keyLabel)}: `;
+    content.appendChild(keySpan);
+  }
+  content.appendChild(document.createTextNode(openChar));
+
+  const collapsedBadge = document.createElement('span');
+  collapsedBadge.className = 'jt-collapsed-badge';
+  collapsedBadge.style.display = 'none';
+  collapsedBadge.textContent = `${entries.length} ${isArray ? 'items' : 'keys'} ${closeChar}${hasTrailingComma ? ',' : ''}`;
+  content.appendChild(collapsedBadge);
+
+  headerLine.append(toggleBtn, content);
+  if (jsonPath) {
+    headerLine.appendChild(createTreeActions(jsonPath, val));
+  }
+
+  const childrenWrap = document.createElement('div');
+  childrenWrap.className = 'jt-children';
+  entries.forEach(([k, v], i) => {
+    const childPath = buildChildJsonPath(jsonPath, k);
+    const childLabel = isArray ? null : String(k);
+    childrenWrap.appendChild(
+      renderJsonTreeNode(v, childLabel, childPath, i < entries.length - 1)
+    );
+  });
+
+  const footerLine = document.createElement('div');
+  footerLine.className = 'jt-line';
+  const footerSpacer = document.createElement('span');
+  footerSpacer.className = 'jt-spacer';
+  const footerText = document.createElement('span');
+  footerText.textContent = `${closeChar}${hasTrailingComma ? ',' : ''}`;
+  footerLine.append(footerSpacer, footerText);
+
+  const setCollapsed = (collapsed: boolean) => {
+    toggleBtn.textContent = collapsed ? '▶' : '▼';
+    childrenWrap.style.display = collapsed ? 'none' : 'block';
+    footerLine.style.display = collapsed ? 'none' : 'flex';
+    collapsedBadge.style.display = collapsed ? 'inline' : 'none';
+  };
+
+  toggleBtn.addEventListener('click', () => {
+    setCollapsed(childrenWrap.style.display !== 'none');
+  });
+  collapsedBadge.addEventListener('click', () => setCollapsed(false));
+
+  node.append(headerLine, childrenWrap, footerLine);
+  return node;
+}
+
+function renderJsonTree(rootVal: unknown, container: HTMLElement): void {
+  container.innerHTML = '';
+  container.appendChild(renderJsonTreeNode(rootVal, null, '', false));
+}
+
+function setAllTreeNodesCollapsed(collapsed: boolean): void {
+  resJsonTreeEl.querySelectorAll<HTMLButtonElement>('.jt-toggle').forEach((btn) => {
+    const isCurrentlyCollapsed = btn.textContent === '▶';
+    if (isCurrentlyCollapsed !== collapsed) {
+      btn.click();
+    }
+  });
+}
+
+function renderResponse(): void {
+  const tab = getActiveTab();
+  lastResponse = tab.response;
+
+  btnSendEl.disabled = tab.isSending;
+  btnSendEl.textContent = tab.isSending ? 'Sending...' : 'Send';
+
+  resEmptyEl.style.display = 'none';
+  resLoadingEl.style.display = 'none';
+  resErrorEl.style.display = 'none';
+
+  if (tab.isSending) {
+    resMetaEl.style.display = 'none';
+    resTabBodyEl.style.display = 'none';
+    resTabHeadersEl.style.display = 'none';
+    resTabExtractedEl.style.display = 'none';
+    resLoadingEl.style.display = 'flex';
+    return;
+  }
+
+  if (tab.error) {
+    resMetaEl.style.display = 'none';
+    resTabBodyEl.style.display = 'none';
+    resTabHeadersEl.style.display = 'none';
+    resTabExtractedEl.style.display = 'none';
+    resErrorEl.style.display = 'block';
+    resErrorEl.textContent = tab.error;
+    return;
+  }
+
+  if (!lastResponse) {
+    resMetaEl.style.display = 'none';
+    resTabBodyEl.style.display = 'none';
+    resTabHeadersEl.style.display = 'none';
+    resTabExtractedEl.style.display = 'none';
+    resEmptyEl.style.display = 'flex';
+    return;
+  }
+
+  resMetaEl.style.display = 'flex';
+  if (tab.extractedVars.length > 0) {
+    resExtractedEl.style.display = 'inline-block';
+    resExtractedEl.textContent = `Extracted: ${tab.extractedVars.length}`;
+    resExtractedEl.title = 'Click to view extracted variables';
+  } else {
+    resExtractedEl.style.display = 'none';
+  }
+  const s = lastResponse.status;
+  resStatusEl.textContent = `${s} ${lastResponse.status_text}`.trim();
+  resStatusEl.className =
+    'status-badge ' +
+    (s >= 200 && s < 300
+      ? 'status-2xx'
+      : s >= 300 && s < 400
+      ? 'status-3xx'
+      : s >= 400 && s < 500
+      ? 'status-4xx'
+      : 'status-5xx');
+  resTimeEl.textContent = `${lastResponse.duration_ms} ms`;
+  resSizeEl.textContent = formatBytes(lastResponse.size_bytes);
+  resHeadersCountEl.textContent =
+    lastResponse.headers.length > 0 ? `(${lastResponse.headers.length})` : '';
+  resExtractedCountEl.textContent =
+    tab.extractedVars.length > 0 ? `(${tab.extractedVars.length})` : '';
+
+  resTabBodyEl.style.display = activeResTab === 'body' ? 'flex' : 'none';
+  resTabHeadersEl.style.display = activeResTab === 'headers' ? 'flex' : 'none';
+  resTabExtractedEl.style.display = activeResTab === 'extracted' ? 'flex' : 'none';
+
+  resExtractedTbodyEl.innerHTML = '';
+  if (tab.extractedVars.length === 0) {
+    resExtractedEmptyEl.style.display = 'block';
+    resExtractedTableEl.style.display = 'none';
+  } else {
+    resExtractedEmptyEl.style.display = 'none';
+    resExtractedTableEl.style.display = 'table';
+    tab.extractedVars.forEach((item) => {
+      const tr = document.createElement('tr');
+      const tdVar = document.createElement('td');
+      tdVar.textContent = item.envVar;
+      tdVar.style.color = '#fbbf24';
+      const tdPath = document.createElement('td');
+      tdPath.textContent = item.jsonPath;
+      tdPath.style.color = 'var(--text-muted)';
+      const tdVal = document.createElement('td');
+      tdVal.textContent = item.value;
+      tr.append(tdVar, tdPath, tdVal);
+      resExtractedTbodyEl.appendChild(tr);
+    });
+  }
+
+  btnViewPrettyEl.classList.toggle('active', resViewMode === 'pretty');
+  btnViewRawEl.classList.toggle('active', resViewMode === 'raw');
+
+  if (isDiffMode && pinnedResponseText !== null) {
+    renderResponseDiff(pinnedResponseText, getFormattedResponseText());
+    resDiffOutputEl.style.display = 'block';
+    resJsonTreeEl.style.display = 'none';
+    resBodyOutputEl.style.display = 'none';
+    btnExpandAllEl.style.display = 'none';
+    btnCollapseAllEl.style.display = 'none';
+  } else {
+    resDiffOutputEl.style.display = 'none';
+    let renderedTree = false;
+    if (resViewMode === 'pretty' && lastResponse.is_json) {
+      try {
+        const parsed = JSON.parse(lastResponse.body);
+        if (lastResponse.size_bytes <= 300_000) {
+          renderJsonTree(parsed, resJsonTreeEl);
+          renderedTree = true;
+        } else {
+          const formatted = JSON.stringify(parsed, null, 2);
+          resBodyOutputEl.innerHTML = highlightJson(formatted);
+        }
+      } catch {
+        resBodyOutputEl.textContent = lastResponse.body;
+      }
+    } else {
+      resBodyOutputEl.textContent = lastResponse.body || '(empty body)';
+    }
+
+    resJsonTreeEl.style.display = renderedTree ? 'block' : 'none';
+    resBodyOutputEl.style.display = renderedTree ? 'none' : 'block';
+    btnExpandAllEl.style.display = renderedTree ? 'inline-block' : 'none';
+    btnCollapseAllEl.style.display = renderedTree ? 'inline-block' : 'none';
+  }
+
+  resHeadersTbodyEl.innerHTML = '';
+  lastResponse.headers.forEach((h) => {
+    const tr = document.createElement('tr');
+    const tdKey = document.createElement('td');
+    tdKey.textContent = h.key;
+    const tdVal = document.createElement('td');
+    tdVal.textContent = h.value;
+    tr.append(tdKey, tdVal);
+    resHeadersTbodyEl.appendChild(tr);
+  });
+}
+
+function collectCurrentDraft(): RequestDraft {
+  currentDraft.method = reqMethodEl.value as HttpMethod;
+  currentDraft.url = reqUrlEl.value.trim();
+  const sec = Number(reqTimeoutEl.value) || 30;
+  currentDraft.timeout_ms = Math.max(1, Math.min(300, sec)) * 1000;
+  currentDraft.updatedAt = Date.now();
+  return structuredClone(currentDraft);
+}
+
+function buildResolvedPayload(draft: RequestDraft) {
+  const envMap = getActiveEnvMap();
+  const resolvedUrl = resolveTemplate(draft.url, envMap);
+  const qIdx = resolvedUrl.indexOf('?');
+  const baseUrl = qIdx === -1 ? resolvedUrl : resolvedUrl.slice(0, qIdx);
+
+  let auth: AuthConfig = { type: 'none' };
+  if (draft.auth.type === 'bearer') {
+    auth = { type: 'bearer', token: resolveTemplate(draft.auth.token, envMap) };
+  } else if (draft.auth.type === 'basic') {
+    auth = {
+      type: 'basic',
+      username: resolveTemplate(draft.auth.username, envMap),
+      password: resolveTemplate(draft.auth.password, envMap),
+    };
+  }
+
+  let body: Record<string, unknown> = { type: 'none' };
+  if (draft.body.type === 'json') {
+    body = { type: 'json', content: resolveTemplate(draft.body.content, envMap) };
+  } else if (draft.body.type === 'raw') {
+    body = {
+      type: 'raw',
+      content: resolveTemplate(draft.body.content, envMap),
+      content_type: resolveTemplate(draft.body.content_type, envMap),
+    };
+  } else if (draft.body.type === 'urlencoded') {
+    body = { type: 'urlencoded', fields: resolveKvRows(draft.body.fields, envMap) };
+  } else if (draft.body.type === 'multipart') {
+    body = {
+      type: 'multipart',
+      fields: draft.body.fields.map((f) => ({
+        key: resolveTemplate(f.key, envMap),
+        value: f.fieldType === 'text' ? resolveTemplate(f.value, envMap) : '',
+        field_type: f.fieldType,
+        file_name: f.fileName || null,
+        file_bytes: f.fieldType === 'file' ? multipartFileCache.get(f.id) || null : null,
+        enabled: f.enabled,
+      })),
+    };
+  }
+
+  const proj = getActiveProject();
+  return {
+    method: draft.method,
+    url: baseUrl,
+    params: resolveKvRows(draft.params, envMap),
+    headers: resolveKvRows(draft.headers, envMap),
+    auth,
+    body,
+    timeout_ms: draft.timeout_ms,
+    project_id: proj.id,
+    use_cookies: Boolean(proj.useCookies),
+    ignore_ssl: Boolean(proj.ignoreSsl),
+  };
+}
+
+async function handleSendRequest(): Promise<void> {
+  const sendingTab = getActiveTab();
+  if (sendingTab.isSending) return;
+
+  const draft = collectCurrentDraft();
+  sendingTab.draft = draft;
+
+  if (!draft.url) {
+    sendingTab.response = null;
+    sendingTab.error = 'Please enter a request URL.';
+    renderResponse();
+    reqUrlEl.focus();
+    return;
+  }
+
+  sendingTab.isSending = true;
+  sendingTab.error = null;
+  renderResponse();
+
+  const proj = getActiveProject();
+  const historyEntry: RequestDraft = { ...structuredClone(draft), id: uid() };
+  proj.history = [historyEntry, ...proj.history].slice(0, 50);
+  renderSidebar();
+  void persistWorkspace();
+
+  try {
+    const payload = buildResolvedPayload(draft);
+    const res = await invoke<HttpResponsePayload>('send_http_request', { payload });
+    sendingTab.response = res;
+    sendingTab.error = null;
+    sendingTab.extractedVars = applyResponseExtractions(draft, res);
+    historyEntry.lastStatus = res.status;
+    historyEntry.lastDurationMs = res.duration_ms;
+    renderSidebar();
+    void persistWorkspace();
+  } catch (err) {
+    sendingTab.response = null;
+    sendingTab.error = String(err);
+    sendingTab.extractedVars = [];
+  } finally {
+    sendingTab.isSending = false;
+    if (getActiveTab().tabId === sendingTab.tabId) {
+      renderResponse();
+    }
+  }
+}
+
+async function handleSaveRequest(): Promise<void> {
+  const proj = getActiveProject();
+  const draft = collectCurrentDraft();
+  if (!draft.name) {
+    const suggested = draft.url || 'Untitled Request';
+    const inputName = await openPromptModal('Save Request', suggested, 'Request name...');
+    if (!inputName) return;
+    draft.name = inputName;
+    currentDraft.name = inputName;
+  }
+
+  const existingIdx = proj.saved.findIndex((x) => x.id === draft.id);
+  if (existingIdx >= 0) {
+    proj.saved[existingIdx] = draft;
+  } else {
+    proj.saved.unshift(draft);
+  }
+  sidebarTab = 'saved';
+  document.querySelectorAll('.sidebar-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-sidebar-tab') === 'saved');
+  });
+  renderSidebar();
+  renderRequestTabs();
+  await persistWorkspace();
+
+  const orig = btnSaveEl.textContent;
+  btnSaveEl.textContent = 'Saved!';
+  setTimeout(() => {
+    btnSaveEl.textContent = orig;
+  }, 1000);
+}
+
+// Environment Manager Modal
+function renderEnvModal(): void {
+  const proj = getActiveProject();
+  envModalProjectNameEl.textContent = proj.name;
+
+  if (editingEnvId && !proj.environments.some((e) => e.id === editingEnvId)) {
+    editingEnvId = null;
+  }
+  if (!editingEnvId && proj.environments.length > 0) {
+    editingEnvId = proj.activeEnvId || proj.environments[0].id;
+  }
+
+  envModalListEl.innerHTML = '';
+  proj.environments.forEach((env) => {
+    const item = document.createElement('div');
+    item.className = `env-list-item${env.id === editingEnvId ? ' active' : ''}`;
+    item.textContent = env.name || 'Unnamed';
+    item.addEventListener('click', () => {
+      editingEnvId = env.id;
+      renderEnvModal();
+    });
+    envModalListEl.appendChild(item);
+  });
+
+  const currentEnv = proj.environments.find((e) => e.id === editingEnvId) || null;
+  if (!currentEnv) {
+    envEditorEmptyEl.style.display = 'block';
+    envEditorBodyEl.style.display = 'none';
+    return;
+  }
+
+  envEditorEmptyEl.style.display = 'none';
+  envEditorBodyEl.style.display = 'flex';
+  envNameInputEl.value = currentEnv.name;
+  if (currentEnv.variables.length === 0) {
+    currentEnv.variables.push({ key: '', value: '', enabled: true });
+  }
+  renderEnvVarsTable(currentEnv.variables);
+}
+
+function renderEnvVarsTable(variables: KeyValueRow[]): void {
+  envVarsTableEl.innerHTML = '';
+  variables.forEach((row, idx) => {
+    const rowEl = document.createElement('div');
+    rowEl.className = 'env-kv-row';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = row.enabled;
+    cb.addEventListener('change', () => {
+      row.enabled = cb.checked;
+      void persistWorkspace();
+    });
+
+    const keyInput = document.createElement('input');
+    keyInput.type = 'text';
+    keyInput.placeholder = 'Variable (e.g. base_url)';
+    keyInput.value = row.key;
+    keyInput.spellcheck = false;
+    keyInput.addEventListener('input', () => {
+      row.key = keyInput.value;
+      void persistWorkspace();
+    });
+
+    const valInput = document.createElement('input');
+    valInput.type = row.isSecret ? 'password' : 'text';
+    valInput.placeholder = 'Value';
+    valInput.value = row.value;
+    valInput.spellcheck = false;
+    valInput.addEventListener('input', () => {
+      row.value = valInput.value;
+      void persistWorkspace();
+    });
+
+    const secretBtn = document.createElement('button');
+    secretBtn.type = 'button';
+    secretBtn.className = `env-secret-btn${row.isSecret ? ' active' : ''}`;
+    secretBtn.textContent = row.isSecret ? '🔒' : '🔓';
+    secretBtn.title = row.isSecret
+      ? 'Secret variable (masked & hidden on Export by default)'
+      : 'Mark as Secret variable';
+    secretBtn.addEventListener('click', () => {
+      row.isSecret = !row.isSecret;
+      valInput.type = row.isSecret ? 'password' : 'text';
+      secretBtn.classList.toggle('active', Boolean(row.isSecret));
+      secretBtn.textContent = row.isSecret ? '🔒' : '🔓';
+      secretBtn.title = row.isSecret
+        ? 'Secret variable (masked & hidden on Export by default)'
+        : 'Mark as Secret variable';
+      void persistWorkspace();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'kv-del';
+    delBtn.textContent = '×';
+    delBtn.title = 'Remove variable';
+    delBtn.addEventListener('click', () => {
+      variables.splice(idx, 1);
+      if (variables.length === 0) {
+        variables.push({ key: '', value: '', enabled: true });
+      }
+      renderEnvVarsTable(variables);
+      void persistWorkspace();
+    });
+
+    rowEl.append(cb, keyInput, valInput, secretBtn, delBtn);
+    envVarsTableEl.appendChild(rowEl);
+  });
+}
+
+function openEnvModal(focusVarName?: string): void {
+  const proj = getActiveProject();
+  if (proj.environments.length === 0) {
+    const defEnv: EnvironmentConfig = {
+      id: uid(),
+      name: 'Local',
+      variables: [{ key: '', value: '', enabled: true }],
+    };
+    proj.environments.push(defEnv);
+    proj.activeEnvId = defEnv.id;
+  }
+  editingEnvId = proj.activeEnvId || proj.environments[0].id;
+  if (!proj.activeEnvId) {
+    proj.activeEnvId = editingEnvId;
+  }
+
+  let focusIdx = -1;
+  if (focusVarName) {
+    const targetEnv = proj.environments.find((e) => e.id === editingEnvId);
+    if (targetEnv) {
+      focusIdx = targetEnv.variables.findIndex((v) => v.key.trim() === focusVarName);
+      if (focusIdx === -1) {
+        // Remove trailing blank row if present before appending
+        const last = targetEnv.variables[targetEnv.variables.length - 1];
+        if (last && !last.key && !last.value) {
+          last.key = focusVarName;
+          last.enabled = true;
+          focusIdx = targetEnv.variables.length - 1;
+        } else {
+          targetEnv.variables.push({ key: focusVarName, value: '', enabled: true });
+          focusIdx = targetEnv.variables.length - 1;
+        }
+      }
+    }
+  }
+
+  renderEnvModal();
+  envModalEl.style.display = 'flex';
+
+  if (focusIdx >= 0) {
+    const rows = envVarsTableEl.querySelectorAll<HTMLDivElement>('.env-kv-row');
+    const targetRow = rows[focusIdx];
+    if (targetRow) {
+      targetRow.scrollIntoView({ block: 'center' });
+      const inputs = targetRow.querySelectorAll<HTMLInputElement>('input[type="text"], input[type="password"]');
+      const valInput = inputs[1] || inputs[0];
+      if (valInput) {
+        valInput.focus();
+        valInput.select();
+      }
+    }
+  }
+}
+
+function refreshAllHighlights(): void {
+  syncUrlHighlight();
+  syncBodyHighlight();
+  syncAuthHighlights();
+  renderKvTable(paramsTableEl, currentDraft.params, onParamsChanged);
+  renderKvTable(headersTableEl, currentDraft.headers, updateIndicators);
+  if (currentDraft.body.type === 'urlencoded') {
+    renderKvTable(urlencodedTableEl, currentDraft.body.fields, updateIndicators);
+  }
+}
+
+function closeEnvModal(): void {
+  envModalEl.style.display = 'none';
+  renderProjectAndEnvSelectors();
+  refreshAllHighlights();
+  void persistWorkspace();
+}
+
+// Project & Env Event Bindings
+projectSelectEl.addEventListener('change', async () => {
+  syncCurrentDraftToTab();
+  workspace.activeProjectId = projectSelectEl.value;
+  const tab = getActiveTab();
+  lastResponse = tab.response;
+  loadDraftIntoUi(tab.draft);
+  renderProjectAndEnvSelectors();
+  renderRequestTabs();
+  renderResponse();
+  await persistWorkspace();
+});
+
+btnAddProjectEl.addEventListener('click', async () => {
+  const name = await openPromptModal('New Project', '', 'e.g. Auth Service');
+  if (!name) return;
+  syncCurrentDraftToTab();
+  const proj = createDefaultProject(name);
+  workspace.projects.push(proj);
+  workspace.activeProjectId = proj.id;
+  const tab = getActiveTab();
+  lastResponse = tab.response;
+  loadDraftIntoUi(tab.draft);
+  renderProjectAndEnvSelectors();
+  renderRequestTabs();
+  renderResponse();
+  await persistWorkspace();
+});
+
+btnRenameProjectEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const name = await openPromptModal('Rename Project', proj.name, 'Project name...');
+  if (!name) return;
+  proj.name = name;
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+});
+
+btnDeleteProjectEl.addEventListener('click', async () => {
+  if (workspace.projects.length <= 1) return;
+  const proj = getActiveProject();
+  delete tabsByProject[proj.id];
+  workspace.projects = workspace.projects.filter((p) => p.id !== proj.id);
+  workspace.activeProjectId = workspace.projects[0].id;
+  const tab = getActiveTab();
+  lastResponse = tab.response;
+  loadDraftIntoUi(tab.draft);
+  renderProjectAndEnvSelectors();
+  renderRequestTabs();
+  renderResponse();
+  await persistWorkspace();
+});
+
+envSelectEl.addEventListener('change', async () => {
+  const proj = getActiveProject();
+  proj.activeEnvId = envSelectEl.value || null;
+  refreshAllHighlights();
+  await persistWorkspace();
+});
+
+btnManageEnvEl.addEventListener('click', () => openEnvModal());
+$<HTMLButtonElement>('env-modal-close').addEventListener('click', closeEnvModal);
+$<HTMLButtonElement>('env-modal-done').addEventListener('click', closeEnvModal);
+
+$<HTMLButtonElement>('btn-add-env').addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const newEnv: EnvironmentConfig = {
+    id: uid(),
+    name: `Env ${proj.environments.length + 1}`,
+    variables: [{ key: '', value: '', enabled: true }],
+  };
+  proj.environments.push(newEnv);
+  editingEnvId = newEnv.id;
+  if (!proj.activeEnvId) {
+    proj.activeEnvId = newEnv.id;
+  }
+  renderEnvModal();
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+});
+
+envNameInputEl.addEventListener('input', () => {
+  const proj = getActiveProject();
+  const env = proj.environments.find((e) => e.id === editingEnvId);
+  if (!env) return;
+  env.name = envNameInputEl.value;
+  renderEnvModal();
+  renderProjectAndEnvSelectors();
+  void persistWorkspace();
+});
+
+$<HTMLButtonElement>('btn-delete-env').addEventListener('click', async () => {
+  const proj = getActiveProject();
+  if (!editingEnvId) return;
+  proj.environments = proj.environments.filter((e) => e.id !== editingEnvId);
+  if (proj.activeEnvId === editingEnvId) {
+    proj.activeEnvId = proj.environments[0]?.id || null;
+  }
+  editingEnvId = proj.environments[0]?.id || null;
+  renderEnvModal();
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+});
+
+$<HTMLButtonElement>('btn-add-env-var').addEventListener('click', () => {
+  const proj = getActiveProject();
+  const env = proj.environments.find((e) => e.id === editingEnvId);
+  if (!env) return;
+  env.variables.push({ key: '', value: '', enabled: true });
+  renderEnvModal();
+});
+
+// Request Event Bindings
+reqMethodEl.addEventListener('change', () => {
+  currentDraft.method = reqMethodEl.value as HttpMethod;
+  updateMethodSelectClass();
+  renderRequestTabs();
+});
+
+reqUrlEl.addEventListener('input', () => {
+  currentDraft.url = reqUrlEl.value;
+  syncUrlHighlight();
+  syncUrlToParams();
+  renderRequestTabs();
+});
+
+reqUrlEl.addEventListener('scroll', () => {
+  urlHighlightEl.scrollLeft = reqUrlEl.scrollLeft;
+});
+
+reqUrlEl.addEventListener('paste', (e) => {
+  const text = e.clipboardData?.getData('text') || '';
+  if (isCurlCommand(text)) {
+    e.preventDefault();
+    try {
+      const draft = parseCurlToDraft(text, uid, {
+        filterBrowserHeaders: true,
+        envMap: getActiveEnvMap(),
+      });
+      openDraftInTab(draft);
+    } catch (err) {
+      console.error('cURL paste parse failed:', err);
+    }
+    return;
+  }
+
+  const trimmed = text.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    const replaced = replaceMatchingEnvVars(trimmed, getActiveEnvMap());
+    if (replaced !== trimmed) {
+      e.preventDefault();
+      const start = reqUrlEl.selectionStart ?? reqUrlEl.value.length;
+      const end = reqUrlEl.selectionEnd ?? reqUrlEl.value.length;
+      reqUrlEl.value = reqUrlEl.value.slice(0, start) + replaced + reqUrlEl.value.slice(end);
+      const nextPos = start + replaced.length;
+      reqUrlEl.setSelectionRange(nextPos, nextPos);
+      currentDraft.url = reqUrlEl.value;
+      syncUrlHighlight();
+      syncUrlToParams();
+      renderRequestTabs();
+    }
+  }
+});
+
+reqUrlEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    void handleSendRequest();
+  }
+});
+
+btnSendEl.addEventListener('click', () => void handleSendRequest());
+btnSaveEl.addEventListener('click', () => void handleSaveRequest());
+
+btnNewEl.addEventListener('click', () => {
+  createNewTab();
+});
+
+$<HTMLButtonElement>('btn-add-param').addEventListener('click', () => {
+  currentDraft.params.push({ key: '', value: '', enabled: true });
+  renderKvTable(paramsTableEl, currentDraft.params, onParamsChanged);
+});
+
+$<HTMLButtonElement>('btn-add-header').addEventListener('click', () => {
+  currentDraft.headers.push({ key: '', value: '', enabled: true });
+  renderKvTable(headersTableEl, currentDraft.headers, updateIndicators);
+});
+
+$<HTMLButtonElement>('btn-add-form').addEventListener('click', () => {
+  if (currentDraft.body.type === 'urlencoded') {
+    currentDraft.body.fields.push({ key: '', value: '', enabled: true });
+    renderKvTable(urlencodedTableEl, currentDraft.body.fields, updateIndicators);
+  }
+});
+
+$<HTMLButtonElement>('btn-add-multipart').addEventListener('click', () => {
+  if (currentDraft.body.type === 'multipart') {
+    currentDraft.body.fields.push({
+      id: uid(),
+      key: '',
+      value: '',
+      fieldType: 'text',
+      enabled: true,
+    });
+    renderMultipartTable(currentDraft.body.fields);
+  }
+});
+
+document.querySelectorAll<HTMLInputElement>('input[name="body-type"]').forEach((radio) => {
+  radio.addEventListener('change', () => {
+    const val = radio.value as BodyConfig['type'];
+    if (val === 'none') {
+      currentDraft.body = { type: 'none' };
+    } else if (val === 'json') {
+      const prev = currentDraft.body.type === 'raw' ? currentDraft.body.content : '';
+      currentDraft.body = { type: 'json', content: prev };
+    } else if (val === 'raw') {
+      const prev = currentDraft.body.type === 'json' ? currentDraft.body.content : '';
+      currentDraft.body = {
+        type: 'raw',
+        content: prev,
+        content_type: rawContentTypeEl.value || 'text/plain',
+      };
+    } else if (val === 'urlencoded') {
+      currentDraft.body = {
+        type: 'urlencoded',
+        fields: [{ key: '', value: '', enabled: true }],
+      };
+    } else if (val === 'multipart') {
+      currentDraft.body = {
+        type: 'multipart',
+        fields: [{ id: uid(), key: '', value: '', fieldType: 'text', enabled: true }],
+      };
+    }
+    renderBodySection();
+  });
+});
+
+bodyEditorEl.addEventListener('input', () => {
+  if (currentDraft.body.type === 'json' || currentDraft.body.type === 'raw') {
+    currentDraft.body.content = bodyEditorEl.value;
+    syncBodyHighlight();
+  }
+});
+
+bodyEditorEl.addEventListener('scroll', () => {
+  bodyHighlightEl.scrollTop = bodyEditorEl.scrollTop;
+  bodyHighlightEl.scrollLeft = bodyEditorEl.scrollLeft;
+});
+
+bodyEditorEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const start = bodyEditorEl.selectionStart;
+    const end = bodyEditorEl.selectionEnd;
+    bodyEditorEl.value =
+      bodyEditorEl.value.slice(0, start) + '  ' + bodyEditorEl.value.slice(end);
+    bodyEditorEl.selectionStart = bodyEditorEl.selectionEnd = start + 2;
+    if (currentDraft.body.type === 'json' || currentDraft.body.type === 'raw') {
+      currentDraft.body.content = bodyEditorEl.value;
+      syncBodyHighlight();
+    }
+  }
+});
+
+rawContentTypeEl.addEventListener('input', () => {
+  if (currentDraft.body.type === 'raw') {
+    currentDraft.body.content_type = rawContentTypeEl.value;
+  }
+});
+
+btnFormatJsonEl.addEventListener('click', () => {
+  if (currentDraft.body.type !== 'json') return;
+  try {
+    const parsed = JSON.parse(bodyEditorEl.value);
+    const formatted = JSON.stringify(parsed, null, 2);
+    bodyEditorEl.value = formatted;
+    currentDraft.body.content = formatted;
+    syncBodyHighlight();
+  } catch {
+    // Ignore invalid JSON
+  }
+});
+
+authTypeEl.addEventListener('change', () => {
+  const val = authTypeEl.value as AuthConfig['type'];
+  if (val === 'none') {
+    currentDraft.auth = { type: 'none' };
+  } else if (val === 'bearer') {
+    currentDraft.auth = { type: 'bearer', token: authBearerTokenEl.value };
+  } else if (val === 'basic') {
+    currentDraft.auth = {
+      type: 'basic',
+      username: authBasicUserEl.value,
+      password: authBasicPassEl.value,
+    };
+  }
+  renderAuthSection();
+});
+
+authBearerTokenEl.addEventListener('input', () => {
+  if (currentDraft.auth.type === 'bearer') {
+    currentDraft.auth.token = authBearerTokenEl.value;
+  }
+  syncAuthHighlights();
+});
+
+authBearerTokenEl.addEventListener('scroll', () => {
+  authBearerHighlightEl.scrollLeft = authBearerTokenEl.scrollLeft;
+});
+
+authBasicUserEl.addEventListener('input', () => {
+  if (currentDraft.auth.type === 'basic') {
+    currentDraft.auth.username = authBasicUserEl.value;
+  }
+  syncAuthHighlights();
+});
+
+authBasicUserEl.addEventListener('scroll', () => {
+  authBasicUserHighlightEl.scrollLeft = authBasicUserEl.scrollLeft;
+});
+
+authBasicPassEl.addEventListener('input', () => {
+  if (currentDraft.auth.type === 'basic') {
+    currentDraft.auth.password = authBasicPassEl.value;
+  }
+  syncAuthHighlights();
+});
+
+$<HTMLButtonElement>('btn-add-extract').addEventListener('click', () => {
+  if (!currentDraft.extracts) {
+    currentDraft.extracts = [];
+  }
+  currentDraft.extracts.push({ envVar: '', jsonPath: '', enabled: true });
+  renderExtractTable(currentDraft.extracts);
+});
+
+document.querySelectorAll<HTMLButtonElement>('[data-req-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeReqTab = btn.getAttribute('data-req-tab') as typeof activeReqTab;
+    document.querySelectorAll('[data-req-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+    (['params', 'headers', 'body', 'auth', 'extract'] as const).forEach((t) => {
+      $(`tab-${t}`).classList.toggle('active', t === activeReqTab);
+    });
+  });
+});
+
+resExtractedEl.addEventListener('click', () => {
+  activeResTab = 'extracted';
+  document.querySelectorAll('[data-res-tab]').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-res-tab') === 'extracted');
+  });
+  if (lastResponse) renderResponse();
+});
+
+document.querySelectorAll<HTMLButtonElement>('[data-res-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeResTab = btn.getAttribute('data-res-tab') as typeof activeResTab;
+    document.querySelectorAll('[data-res-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+    if (lastResponse) renderResponse();
+  });
+});
+
+document.querySelectorAll<HTMLButtonElement>('[data-sidebar-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    sidebarTab = btn.getAttribute('data-sidebar-tab') as 'saved' | 'history';
+    document.querySelectorAll('[data-sidebar-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+    renderSidebar();
+  });
+});
+
+sidebarSearchEl.addEventListener('input', () => renderSidebar());
+
+btnAddFolderEl.addEventListener('click', async () => {
+  const folderName = await openPromptModal('New Folder', '', 'e.g. Auth');
+  if (!folderName) return;
+  const proj = getActiveProject();
+  if (!proj.folders) proj.folders = [];
+  if (!proj.folders.includes(folderName)) {
+    proj.folders.push(folderName);
+  }
+  renderSidebar();
+  await persistWorkspace();
+});
+
+sidebarListEl.addEventListener('dragover', (e) => {
+  if (!draggingSavedId || sidebarTab !== 'saved') return;
+  e.preventDefault();
+  sidebarListEl.classList.add('drag-over-root');
+});
+
+sidebarListEl.addEventListener('dragleave', (e) => {
+  if (e.target === sidebarListEl) {
+    sidebarListEl.classList.remove('drag-over-root');
+  }
+});
+
+sidebarListEl.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  sidebarListEl.classList.remove('drag-over-root');
+  if (!draggingSavedId || sidebarTab !== 'saved') return;
+  const proj = getActiveProject();
+  const targetItem = proj.saved.find((x) => x.id === draggingSavedId);
+  if (targetItem && targetItem.folder) {
+    delete targetItem.folder;
+    if (currentDraft.id === targetItem.id) {
+      delete currentDraft.folder;
+    }
+    renderSidebar();
+    await persistWorkspace();
+  }
+});
+
+btnClearSidebarEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  proj.history = [];
+  renderSidebar();
+  renderRequestTabs();
+  await persistWorkspace();
+});
+
+btnViewPrettyEl.addEventListener('click', () => {
+  resViewMode = 'pretty';
+  renderResponse();
+});
+
+btnViewRawEl.addEventListener('click', () => {
+  resViewMode = 'raw';
+  renderResponse();
+});
+
+btnExpandAllEl.addEventListener('click', () => setAllTreeNodesCollapsed(false));
+btnCollapseAllEl.addEventListener('click', () => setAllTreeNodesCollapsed(true));
+
+$<HTMLButtonElement>('qe-modal-close').addEventListener('click', closeQuickExtractModal);
+$<HTMLButtonElement>('qe-modal-cancel').addEventListener('click', closeQuickExtractModal);
+$<HTMLButtonElement>('qe-modal-save').addEventListener('click', saveQuickExtract);
+qeVarInputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !acState) {
+    e.preventDefault();
+    saveQuickExtract();
+  } else if (e.key === 'Escape' && !acState) {
+    e.preventDefault();
+    closeQuickExtractModal();
+  }
+});
+attachPlainEnvAutocomplete(qeVarInputEl);
+
+let resSearchMatches: HTMLElement[] = [];
+let resSearchIdx = -1;
+
+function clearResponseSearchHighlights(): void {
+  resSearchMatches = [];
+  resSearchIdx = -1;
+  resSearchCountEl.textContent = '0/0';
+  resJsonTreeEl.querySelectorAll('.jt-line.search-hit, .jt-line.search-current').forEach((el) => {
+    el.classList.remove('search-hit', 'search-current');
+  });
+}
+
+function expandParentsOfTreeLine(lineEl: HTMLElement): void {
+  let curr: HTMLElement | null = lineEl.parentElement;
+  while (curr && curr !== resJsonTreeEl) {
+    if (curr.classList.contains('jt-children') && curr.style.display === 'none') {
+      const node = curr.parentElement;
+      const toggle = node?.querySelector<HTMLButtonElement>(':scope > .jt-line > .jt-toggle');
+      if (toggle && toggle.textContent === '▶') {
+        toggle.click();
+      }
+    }
+    curr = curr.parentElement;
+  }
+}
+
+function focusSearchMatch(idx: number): void {
+  if (resSearchMatches.length === 0) return;
+  resSearchMatches.forEach((m) => m.classList.remove('current', 'search-current'));
+  resSearchIdx = (idx + resSearchMatches.length) % resSearchMatches.length;
+  const target = resSearchMatches[resSearchIdx];
+  if (target.classList.contains('jt-line')) {
+    expandParentsOfTreeLine(target);
+    target.classList.add('search-current');
+  } else {
+    target.classList.add('current');
+  }
+  target.scrollIntoView({ block: 'center' });
+  resSearchCountEl.textContent = `${resSearchIdx + 1}/${resSearchMatches.length}`;
+}
+
+function runResponseSearch(): void {
+  const query = resSearchInputEl.value.trim();
+  clearResponseSearchHighlights();
+
+  if (resJsonTreeEl.style.display !== 'none') {
+    if (!query) return;
+    const qLower = query.toLowerCase();
+    const lines = resJsonTreeEl.querySelectorAll<HTMLElement>('.jt-line');
+    lines.forEach((line) => {
+      const content = line.querySelector('.jt-content');
+      if (content && (content.textContent || '').toLowerCase().includes(qLower)) {
+        line.classList.add('search-hit');
+        resSearchMatches.push(line);
+      }
+    });
+    if (resSearchMatches.length > 0) {
+      focusSearchMatch(0);
+    }
+    return;
+  }
+
+  // Fallback for <pre> view
+  if (!lastResponse) return;
+  let plain = lastResponse.body;
+  if (resViewMode === 'pretty' && lastResponse.is_json) {
+    try {
+      plain = JSON.stringify(JSON.parse(lastResponse.body), null, 2);
+    } catch {
+      // keep raw
+    }
+  }
+  if (!query) {
+    if (resViewMode === 'pretty' && lastResponse.is_json) {
+      resBodyOutputEl.innerHTML = highlightJson(plain);
+    } else {
+      resBodyOutputEl.textContent = plain || '(empty body)';
+    }
+    return;
+  }
+
+  const escaped = escapeHtml(plain);
+  const escapedQ = escapeHtml(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(escapedQ, 'gi');
+  resBodyOutputEl.innerHTML = escaped.replace(re, (m) => `<mark class="search-mark">${m}</mark>`);
+  resSearchMatches = Array.from(resBodyOutputEl.querySelectorAll<HTMLElement>('mark.search-mark'));
+  if (resSearchMatches.length > 0) {
+    focusSearchMatch(0);
+  }
+}
+
+function openResponseSearch(): void {
+  if (!lastResponse) return;
+  if (activeResTab !== 'body') {
+    activeResTab = 'body';
+    document.querySelectorAll('[data-res-tab]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-res-tab') === 'body');
+    });
+    renderResponse();
+  }
+  resSearchBarEl.style.display = 'flex';
+  resSearchInputEl.focus();
+  resSearchInputEl.select();
+  if (resSearchInputEl.value) {
+    runResponseSearch();
+  }
+}
+
+function closeResponseSearch(): void {
+  resSearchBarEl.style.display = 'none';
+  resSearchInputEl.value = '';
+  runResponseSearch();
+}
+
+btnResFindEl.addEventListener('click', openResponseSearch);
+$<HTMLButtonElement>('btn-res-search-close').addEventListener('click', closeResponseSearch);
+$<HTMLButtonElement>('btn-res-next').addEventListener('click', () => focusSearchMatch(resSearchIdx + 1));
+$<HTMLButtonElement>('btn-res-prev').addEventListener('click', () => focusSearchMatch(resSearchIdx - 1));
+resSearchInputEl.addEventListener('input', runResponseSearch);
+resSearchInputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    focusSearchMatch(e.shiftKey ? resSearchIdx - 1 : resSearchIdx + 1);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeResponseSearch();
+  }
+});
+
+let pinnedResponseText: string | null = null;
+let isDiffMode = false;
+
+function getFormattedResponseText(): string {
+  if (!lastResponse) return '';
+  if (lastResponse.is_json && resViewMode === 'pretty') {
+    try {
+      return JSON.stringify(JSON.parse(lastResponse.body), null, 2);
+    } catch {
+      return lastResponse.body;
+    }
+  }
+  return lastResponse.body;
+}
+
+function renderResponseDiff(baseText: string, currText: string): void {
+  const a = baseText.split('\n').slice(0, 1500);
+  const b = currText.split('\n').slice(0, 1500);
+  const m = a.length;
+  const n = b.length;
+
+  // Compute LCS DP table
+  const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+
+  resDiffOutputEl.innerHTML = '';
+  let i = 0;
+  let j = 0;
+  const appendLine = (cls: string, prefix: string, text: string) => {
+    const div = document.createElement('div');
+    div.className = `diff-line ${cls}`;
+    div.textContent = `${prefix} ${text}`;
+    resDiffOutputEl.appendChild(div);
+  };
+
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      appendLine('diff-same', ' ', a[i]);
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      appendLine('diff-del', '-', a[i]);
+      i++;
+    } else {
+      appendLine('diff-add', '+', b[j]);
+      j++;
+    }
+  }
+  while (i < m) {
+    appendLine('diff-del', '-', a[i++]);
+  }
+  while (j < n) {
+    appendLine('diff-add', '+', b[j++]);
+  }
+}
+
+btnPinResEl.addEventListener('click', () => {
+  if (pinnedResponseText !== null) {
+    // Unpin
+    pinnedResponseText = null;
+    isDiffMode = false;
+    btnPinResEl.textContent = 'Pin';
+    btnPinResEl.title = 'Pin current response as baseline for Diff';
+    btnPinResEl.classList.remove('btn-cookies-on');
+    btnDiffResEl.style.display = 'none';
+    btnDiffResEl.classList.remove('btn-cookies-on');
+    renderResponse();
+    return;
+  }
+  if (!lastResponse) return;
+  pinnedResponseText = getFormattedResponseText();
+  btnPinResEl.textContent = 'Pinned ×';
+  btnPinResEl.title = 'Click to Unpin';
+  btnPinResEl.classList.add('btn-cookies-on');
+  btnDiffResEl.style.display = 'inline-block';
+});
+
+btnDiffResEl.addEventListener('click', () => {
+  if (pinnedResponseText === null || !lastResponse) return;
+  isDiffMode = !isDiffMode;
+  btnDiffResEl.classList.toggle('btn-cookies-on', isDiffMode);
+  renderResponse();
+});
+
+async function saveTextFileToDisk(
+  defaultName: string,
+  content: string,
+  ext: string
+): Promise<string | null> {
+  const picker = (window as unknown as {
+    showSaveFilePicker?: (opts: unknown) => Promise<{
+      createWritable: () => Promise<{ write: (data: string) => Promise<void>; close: () => Promise<void> }>;
+    }>;
+  }).showSaveFilePicker;
+
+  if (typeof picker === 'function') {
+    try {
+      const handle = await picker({
+        suggestedName: defaultName,
+        types: [{ description: ext.toUpperCase(), accept: { 'application/json': [`.${ext}`] } }],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(content);
+      await writable.close();
+      return defaultName;
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return null;
+    }
+  }
+
+  return await invoke<string>('save_response_file', {
+    filename: defaultName,
+    content,
+  });
+}
+
+btnSaveResEl.addEventListener('click', async () => {
+  if (!lastResponse) return;
+  const text = getFormattedResponseText();
+  const ext = lastResponse.is_json ? 'json' : 'txt';
+  const defaultName = `response-${Date.now()}.${ext}`;
+  try {
+    const savedPath = await saveTextFileToDisk(defaultName, text, ext);
+    if (!savedPath) return;
+    btnSaveResEl.textContent = 'Saved!';
+    btnSaveResEl.title = `Saved to: ${savedPath}`;
+    setTimeout(() => {
+      btnSaveResEl.textContent = 'Save';
+    }, 1500);
+  } catch (err) {
+    console.error('Failed to save response file:', err);
+  }
+});
+
+btnSslEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  proj.ignoreSsl = !proj.ignoreSsl;
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+});
+
+function openExportProjectModal(): void {
+  const proj = getActiveProject();
+  exportProjNameEl.textContent = proj.name;
+  exportIncludeEnvCbEl.checked = true;
+  exportIncludeSecretsCbEl.checked = false;
+  exportProjModalEl.style.display = 'flex';
+}
+
+function closeExportProjectModal(): void {
+  exportProjModalEl.style.display = 'none';
+}
+
+btnExportProjectEl.addEventListener('click', openExportProjectModal);
+$<HTMLButtonElement>('export-proj-close').addEventListener('click', closeExportProjectModal);
+$<HTMLButtonElement>('export-proj-cancel').addEventListener('click', closeExportProjectModal);
+
+$<HTMLButtonElement>('export-proj-confirm').addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const includeNormal = exportIncludeEnvCbEl.checked;
+  const includeSecrets = exportIncludeSecretsCbEl.checked;
+  const exportedProj: Project = {
+    id: proj.id,
+    name: proj.name,
+    environments: proj.environments.map((env) => ({
+      id: env.id,
+      name: env.name,
+      variables: env.variables.map((v) => {
+        const keep = v.isSecret ? includeSecrets : includeNormal;
+        return {
+          key: v.key,
+          value: keep ? v.value : '',
+          enabled: v.enabled,
+          isSecret: v.isSecret,
+        };
+      }),
+    })),
+    activeEnvId: proj.activeEnvId,
+    folders: proj.folders || [],
+    collapsedFolders: [],
+    useCookies: proj.useCookies,
+    ignoreSsl: proj.ignoreSsl,
+    saved: structuredClone(proj.saved),
+    history: [],
+  };
+
+  const bundle = {
+    format: 'litepost-project',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    project: exportedProj,
+  };
+
+  const slug = proj.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'project';
+  const fileName = `${slug}.litepost.json`;
+  try {
+    const saved = await saveTextFileToDisk(fileName, JSON.stringify(bundle, null, 2), 'json');
+    if (saved) {
+      closeExportProjectModal();
+    }
+  } catch (err) {
+    console.error('Failed to export project:', err);
+  }
+});
+
+btnImportProjectEl.addEventListener('click', () => {
+  importProjectFileEl.value = '';
+  importProjectFileEl.click();
+});
+
+importProjectFileEl.addEventListener('change', async () => {
+  const file = importProjectFileEl.files?.[0];
+  if (!file) return;
+  try {
+    const raw = await file.text();
+    const parsed = JSON.parse(raw) as { project?: Project } & Partial<Project>;
+    const srcProj = parsed.project || (Array.isArray(parsed.saved) ? (parsed as Project) : null);
+    if (!srcProj || !Array.isArray(srcProj.saved)) {
+      throw new Error('Invalid .litepost.json project file.');
+    }
+
+    syncCurrentDraftToTab();
+    const newEnvIdMap = new Map<string, string>();
+    const importedEnvs: EnvironmentConfig[] = (srcProj.environments || []).map((e) => {
+      const nid = uid();
+      newEnvIdMap.set(e.id, nid);
+      return {
+        id: nid,
+        name: e.name || 'Env',
+        variables: Array.isArray(e.variables) ? e.variables : [],
+      };
+    });
+
+    const newProj: Project = {
+      id: uid(),
+      name: srcProj.name || file.name.replace(/\.litepost\.json$|\.json$/i, ''),
+      environments: importedEnvs,
+      activeEnvId: srcProj.activeEnvId ? newEnvIdMap.get(srcProj.activeEnvId) || null : null,
+      folders: Array.isArray(srcProj.folders) ? srcProj.folders : [],
+      collapsedFolders: [],
+      useCookies: Boolean(srcProj.useCookies),
+      ignoreSsl: Boolean(srcProj.ignoreSsl),
+      saved: srcProj.saved.map((r) => ({ ...structuredClone(r), id: uid() })),
+      history: [],
+    };
+
+    workspace.projects.push(newProj);
+    workspace.activeProjectId = newProj.id;
+    const tab = getActiveTab();
+    lastResponse = tab.response;
+    loadDraftIntoUi(tab.draft);
+    renderProjectAndEnvSelectors();
+    renderRequestTabs();
+    renderResponse();
+    await persistWorkspace();
+  } catch (err) {
+    console.error('Failed to import project:', err);
+  }
+});
+
+btnCookiesEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  proj.useCookies = !proj.useCookies;
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+});
+
+btnCookiesEl.addEventListener('contextmenu', async (e) => {
+  e.preventDefault();
+  const proj = getActiveProject();
+  await invoke('clear_project_cookies', { projectId: proj.id });
+  const prev = btnCookiesEl.textContent;
+  btnCookiesEl.textContent = 'Cookies Cleared';
+  setTimeout(() => {
+    btnCookiesEl.textContent = prev;
+    renderProjectAndEnvSelectors();
+  }, 1000);
+});
+
+btnCopyResEl.addEventListener('click', async () => {
+  if (!lastResponse) return;
+  let text = lastResponse.body;
+  if (resViewMode === 'pretty' && lastResponse.is_json) {
+    try {
+      text = JSON.stringify(JSON.parse(lastResponse.body), null, 2);
+    } catch {
+      // fallback raw
+    }
+  }
+  await navigator.clipboard.writeText(text);
+  btnCopyResEl.textContent = 'Copied!';
+  setTimeout(() => {
+    btnCopyResEl.textContent = 'Copy';
+  }, 1000);
+});
+
+$<HTMLButtonElement>('btn-try-sample').addEventListener('click', () => {
+  const sample = createEmptyDraft();
+  sample.name = 'Sample Todo';
+  sample.url = 'https://jsonplaceholder.typicode.com/todos/1';
+  openDraftInTab(sample);
+  void handleSendRequest();
+});
+
+function openCurlModal(): void {
+  curlInputEl.value = '';
+  curlErrorEl.style.display = 'none';
+  curlModalEl.style.display = 'flex';
+  curlInputEl.focus();
+}
+
+function closeCurlModal(): void {
+  curlModalEl.style.display = 'none';
+}
+
+function handleImportCurl(): void {
+  try {
+    const draft = parseCurlToDraft(curlInputEl.value, uid, {
+      filterBrowserHeaders: curlFilterCbEl.checked,
+      envMap: curlReplaceEnvCbEl.checked ? getActiveEnvMap() : undefined,
+    });
+    closeCurlModal();
+    openDraftInTab(draft);
+  } catch (err) {
+    curlErrorEl.style.display = 'block';
+    curlErrorEl.textContent = String(err);
+  }
+}
+
+btnImportCurlEl.addEventListener('click', openCurlModal);
+$<HTMLButtonElement>('curl-modal-close').addEventListener('click', closeCurlModal);
+$<HTMLButtonElement>('curl-modal-cancel').addEventListener('click', closeCurlModal);
+$<HTMLButtonElement>('curl-modal-import').addEventListener('click', handleImportCurl);
+
+let activeCodeFormat: SnippetFormat = 'curl';
+
+function buildSnippetDraft(resolveVars: boolean, maskSecrets: boolean): RequestDraft {
+  const draft = collectCurrentDraft();
+  if (!resolveVars) return draft;
+
+  const rawEnvMap = getActiveEnvMap();
+  const envMap: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawEnvMap)) {
+    envMap[k] = maskSecrets && isEnvVarSecret(k) ? `<${k}>` : v;
+  }
+  draft.url = resolveTemplate(draft.url, envMap);
+  draft.params = resolveKvRows(draft.params, envMap);
+  draft.headers = resolveKvRows(draft.headers, envMap);
+  if (draft.auth.type === 'bearer') {
+    draft.auth = { type: 'bearer', token: resolveTemplate(draft.auth.token, envMap) };
+  } else if (draft.auth.type === 'basic') {
+    draft.auth = {
+      type: 'basic',
+      username: resolveTemplate(draft.auth.username, envMap),
+      password: resolveTemplate(draft.auth.password, envMap),
+    };
+  }
+  if (draft.body.type === 'json') {
+    draft.body = { type: 'json', content: resolveTemplate(draft.body.content, envMap) };
+  } else if (draft.body.type === 'raw') {
+    draft.body = {
+      type: 'raw',
+      content: resolveTemplate(draft.body.content, envMap),
+      content_type: resolveTemplate(draft.body.content_type, envMap),
+    };
+  } else if (draft.body.type === 'urlencoded') {
+    draft.body = { type: 'urlencoded', fields: resolveKvRows(draft.body.fields, envMap) };
+  } else if (draft.body.type === 'multipart') {
+    draft.body = {
+      type: 'multipart',
+      fields: draft.body.fields.map((f) => ({
+        ...f,
+        key: resolveTemplate(f.key, envMap),
+        value: f.fieldType === 'text' ? resolveTemplate(f.value, envMap) : f.value,
+      })),
+    };
+  }
+  return draft;
+}
+
+function renderCodeSnippetModal(): void {
+  const draft = buildSnippetDraft(codeResolveCbEl.checked, codeMaskSecretsCbEl.checked);
+  codeOutputEl.textContent = generateSnippet(draft, activeCodeFormat);
+}
+
+function openCodeModal(): void {
+  renderCodeSnippetModal();
+  codeModalEl.style.display = 'flex';
+}
+
+function closeCodeModal(): void {
+  codeModalEl.style.display = 'none';
+}
+
+btnCodeSnippetEl.addEventListener('click', openCodeModal);
+$<HTMLButtonElement>('code-modal-close').addEventListener('click', closeCodeModal);
+$<HTMLButtonElement>('code-modal-done').addEventListener('click', closeCodeModal);
+codeResolveCbEl.addEventListener('change', renderCodeSnippetModal);
+codeMaskSecretsCbEl.addEventListener('change', renderCodeSnippetModal);
+document.querySelectorAll<HTMLButtonElement>('[data-code-fmt]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeCodeFormat = btn.getAttribute('data-code-fmt') as SnippetFormat;
+    document.querySelectorAll('[data-code-fmt]').forEach((b) => b.classList.toggle('active', b === btn));
+    renderCodeSnippetModal();
+  });
+});
+codeCopyBtnEl.addEventListener('click', async () => {
+  await navigator.clipboard.writeText(codeOutputEl.textContent || '');
+  codeCopyBtnEl.textContent = 'Copied!';
+  setTimeout(() => {
+    codeCopyBtnEl.textContent = 'Copy Code';
+  }, 1000);
+});
+
+function applySplitLayout(horizontal: boolean): void {
+  splitPanesEl.classList.toggle('horizontal', horizontal);
+  btnToggleLayoutEl.textContent = horizontal ? '⬒' : '⬓';
+  localStorage.setItem('litepost_layout', horizontal ? 'horizontal' : 'vertical');
+}
+
+btnToggleLayoutEl.addEventListener('click', () => {
+  applySplitLayout(!splitPanesEl.classList.contains('horizontal'));
+});
+
+function openSwaggerModal(): void {
+  swaggerUrlInputEl.value = '';
+  swaggerJsonInputEl.value = '';
+  swaggerErrorEl.style.display = 'none';
+  swaggerModalEl.style.display = 'flex';
+  swaggerUrlInputEl.focus();
+}
+
+function closeSwaggerModal(): void {
+  swaggerModalEl.style.display = 'none';
+}
+
+btnImportSwaggerEl.addEventListener('click', openSwaggerModal);
+$<HTMLButtonElement>('swagger-modal-close').addEventListener('click', closeSwaggerModal);
+$<HTMLButtonElement>('swagger-modal-cancel').addEventListener('click', closeSwaggerModal);
+
+$<HTMLButtonElement>('btn-pick-swagger-file').addEventListener('click', () => {
+  swaggerFileInputEl.click();
+});
+
+swaggerFileInputEl.addEventListener('change', async () => {
+  const file = swaggerFileInputEl.files?.[0];
+  if (!file) return;
+  swaggerJsonInputEl.value = await file.text();
+  swaggerErrorEl.style.display = 'none';
+});
+
+btnFetchSwaggerEl.addEventListener('click', async () => {
+  const url = swaggerUrlInputEl.value.trim();
+  if (!url) {
+    swaggerErrorEl.style.display = 'block';
+    swaggerErrorEl.textContent = 'Please enter a Swagger / OpenAPI JSON URL.';
+    return;
+  }
+  btnFetchSwaggerEl.disabled = true;
+  btnFetchSwaggerEl.textContent = 'Fetching...';
+  swaggerErrorEl.style.display = 'none';
+  try {
+    const res = await invoke<HttpResponsePayload>('send_http_request', {
+      payload: {
+        method: 'GET',
+        url,
+        params: [],
+        headers: [{ key: 'Accept', value: 'application/json', enabled: true }],
+        auth: { type: 'none' },
+        body: { type: 'none' },
+        timeout_ms: 30_000,
+      },
+    });
+    if (res.status >= 400) {
+      throw new Error(`HTTP ${res.status} ${res.status_text}`);
+    }
+    swaggerJsonInputEl.value = res.body;
+  } catch (err) {
+    swaggerErrorEl.style.display = 'block';
+    swaggerErrorEl.textContent = `Fetch failed: ${String(err)}`;
+  } finally {
+    btnFetchSwaggerEl.disabled = false;
+    btnFetchSwaggerEl.textContent = 'Fetch';
+  }
+});
+
+$<HTMLButtonElement>('swagger-modal-import').addEventListener('click', async () => {
+  swaggerErrorEl.style.display = 'none';
+  try {
+    const parsed = parseOpenApiSpec(
+      swaggerJsonInputEl.value,
+      uid,
+      swaggerUrlInputEl.value.trim() || undefined
+    );
+    if (parsed.requests.length === 0) {
+      throw new Error('No endpoints found in this spec.');
+    }
+
+    if (swaggerNewProjectCbEl.checked) {
+      syncCurrentDraftToTab();
+      const envId = uid();
+      const newProj: Project = {
+        id: uid(),
+        name: parsed.projectName,
+        environments: [
+          {
+            id: envId,
+            name: 'Default',
+            variables: [
+              { key: 'base_url', value: parsed.baseUrl || 'http://localhost:3000', enabled: true },
+            ],
+          },
+        ],
+        activeEnvId: envId,
+        folders: parsed.folders,
+        collapsedFolders: [],
+        saved: parsed.requests,
+        history: [],
+      };
+      workspace.projects.push(newProj);
+      workspace.activeProjectId = newProj.id;
+      const tab = getActiveTab();
+      lastResponse = tab.response;
+      loadDraftIntoUi(tab.draft);
+      renderProjectAndEnvSelectors();
+      renderRequestTabs();
+      renderResponse();
+    } else {
+      const proj = getActiveProject();
+      if (!proj.folders) proj.folders = [];
+      parsed.folders.forEach((f) => {
+        if (!proj.folders!.includes(f)) proj.folders!.push(f);
+      });
+      proj.saved = [...parsed.requests, ...proj.saved];
+      if (parsed.baseUrl && proj.environments.length > 0) {
+        const env =
+          proj.environments.find((e) => e.id === proj.activeEnvId) || proj.environments[0];
+        if (!env.variables.some((v) => v.key.trim() === 'base_url')) {
+          env.variables.unshift({ key: 'base_url', value: parsed.baseUrl, enabled: true });
+        }
+      }
+      renderSidebar();
+      refreshAllHighlights();
+    }
+
+    await persistWorkspace();
+    closeSwaggerModal();
+  } catch (err) {
+    swaggerErrorEl.style.display = 'block';
+    swaggerErrorEl.textContent = String(err);
+  }
+});
+
+function hideSidebarContextMenu(): void {
+  sbContextMenuEl.style.display = 'none';
+}
+
+document.addEventListener('click', () => hideSidebarContextMenu());
+
+function openSidebarContextMenu(
+  item: RequestDraft,
+  proj: Project,
+  clientX: number,
+  clientY: number
+): void {
+  sbContextMenuEl.innerHTML = '';
+
+  const addAction = (label: string, onClick: () => void, danger = false) => {
+    const btn = document.createElement('div');
+    btn.className = `ctx-item${danger ? ' danger' : ''}`;
+    btn.textContent = label;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      hideSidebarContextMenu();
+      onClick();
+    });
+    sbContextMenuEl.appendChild(btn);
+  };
+
+  addAction('Duplicate', async () => {
+    const copy: RequestDraft = {
+      ...structuredClone(item),
+      id: uid(),
+      name: `${item.name || item.url || 'Request'} (copy)`,
+      updatedAt: Date.now(),
+    };
+    proj.saved.unshift(copy);
+    renderSidebar();
+    openDraftInTab(copy);
+    await persistWorkspace();
+  });
+
+  if (sidebarTab === 'saved') {
+    addAction('Rename', async () => {
+      const next = await openPromptModal(
+        'Rename Request',
+        item.name || item.url,
+        'Request name...'
+      );
+      if (!next) return;
+      item.name = next;
+      if (currentDraft.id === item.id) {
+        currentDraft.name = next;
+      }
+      const store = getProjectTabStore(proj.id);
+      store.tabs.forEach((t) => {
+        if (t.draft.id === item.id) t.draft.name = next;
+      });
+      renderSidebar();
+      renderRequestTabs();
+      await persistWorkspace();
+    });
+
+    const folderSet = new Set<string>(proj.folders || []);
+    proj.saved.forEach((s) => {
+      if (s.folder) folderSet.add(s.folder);
+    });
+    const folders = Array.from(folderSet).sort((a, b) => a.localeCompare(b));
+
+    if (folders.length > 0 || item.folder) {
+      const sep = document.createElement('div');
+      sep.className = 'ctx-sep';
+      sbContextMenuEl.appendChild(sep);
+
+      const lbl = document.createElement('div');
+      lbl.className = 'ctx-sub-label';
+      lbl.textContent = 'Move to Folder';
+      sbContextMenuEl.appendChild(lbl);
+
+      if (item.folder) {
+        addAction('Root (No Folder)', async () => {
+          delete item.folder;
+          if (currentDraft.id === item.id) delete currentDraft.folder;
+          renderSidebar();
+          await persistWorkspace();
+        });
+      }
+
+      folders.forEach((f) => {
+        if (f === item.folder) return;
+        addAction(`📁 ${f}`, async () => {
+          item.folder = f;
+          if (currentDraft.id === item.id) currentDraft.folder = f;
+          renderSidebar();
+          await persistWorkspace();
+        });
+      });
+    }
+  }
+
+  const sep2 = document.createElement('div');
+  sep2.className = 'ctx-sep';
+  sbContextMenuEl.appendChild(sep2);
+
+  addAction(
+    'Delete',
+    async () => {
+      if (sidebarTab === 'saved') {
+        proj.saved = proj.saved.filter((x) => x.id !== item.id);
+      } else {
+        proj.history = proj.history.filter((x) => x.id !== item.id);
+      }
+      renderSidebar();
+      await persistWorkspace();
+    },
+    true
+  );
+
+  sbContextMenuEl.style.display = 'block';
+  const rect = sbContextMenuEl.getBoundingClientRect();
+  const left = Math.min(clientX, window.innerWidth - rect.width - 8);
+  const top = Math.min(clientY, window.innerHeight - rect.height - 8);
+  sbContextMenuEl.style.left = `${Math.max(6, left)}px`;
+  sbContextMenuEl.style.top = `${Math.max(6, top)}px`;
+}
+
+// Command Palette (Ctrl+K)
+let cmdFiltered: RequestDraft[] = [];
+let cmdSelectedIdx = 0;
+
+function renderCommandPalette(): void {
+  const proj = getActiveProject();
+  const q = cmdInputEl.value.trim().toLowerCase();
+  cmdFiltered = q
+    ? proj.saved.filter(
+        (item) =>
+          (item.name || '').toLowerCase().includes(q) ||
+          item.url.toLowerCase().includes(q) ||
+          item.method.toLowerCase().includes(q) ||
+          (item.folder || '').toLowerCase().includes(q)
+      )
+    : proj.saved.slice(0, 30);
+
+  if (cmdSelectedIdx >= cmdFiltered.length) cmdSelectedIdx = 0;
+  cmdListEl.innerHTML = '';
+
+  if (cmdFiltered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'sidebar-empty';
+    empty.textContent = 'No matching saved requests.';
+    cmdListEl.appendChild(empty);
+    return;
+  }
+
+  cmdFiltered.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = `cmd-item${idx === cmdSelectedIdx ? ' active' : ''}`;
+
+    const m = document.createElement('span');
+    m.className = `method-tag method-${item.method}`;
+    m.textContent = item.method;
+
+    const info = document.createElement('div');
+    info.className = 'sidebar-item-info';
+
+    const t = document.createElement('div');
+    t.className = 'sidebar-item-title';
+    t.textContent = item.name || item.url || 'Untitled';
+
+    const u = document.createElement('div');
+    u.className = 'sidebar-item-url';
+    u.textContent = item.url;
+
+    info.append(t, u);
+    row.append(m, info);
+
+    if (item.folder) {
+      const fTag = document.createElement('span');
+      fTag.className = 'cmd-folder-tag';
+      fTag.textContent = item.folder;
+      row.appendChild(fTag);
+    }
+
+    row.addEventListener('click', () => {
+      closeCommandPalette();
+      openDraftInTab(item);
+    });
+    cmdListEl.appendChild(row);
+  });
+
+  cmdListEl.querySelector('.cmd-item.active')?.scrollIntoView({ block: 'nearest' });
+}
+
+function openCommandPalette(): void {
+  cmdInputEl.value = '';
+  cmdSelectedIdx = 0;
+  renderCommandPalette();
+  cmdModalEl.style.display = 'flex';
+  cmdInputEl.focus();
+}
+
+function closeCommandPalette(): void {
+  cmdModalEl.style.display = 'none';
+}
+
+cmdInputEl.addEventListener('input', () => {
+  cmdSelectedIdx = 0;
+  renderCommandPalette();
+});
+
+cmdInputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (cmdFiltered.length > 0) {
+      cmdSelectedIdx = (cmdSelectedIdx + 1) % cmdFiltered.length;
+      renderCommandPalette();
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (cmdFiltered.length > 0) {
+      cmdSelectedIdx = (cmdSelectedIdx - 1 + cmdFiltered.length) % cmdFiltered.length;
+      renderCommandPalette();
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const target = cmdFiltered[cmdSelectedIdx];
+    if (target) {
+      closeCommandPalette();
+      openDraftInTab(target);
+    }
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeCommandPalette();
+  }
+});
+
+cmdModalEl.addEventListener('click', (e) => {
+  if (e.target === cmdModalEl) closeCommandPalette();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (
+    promptModalEl.style.display !== 'none' ||
+    envModalEl.style.display !== 'none' ||
+    qeModalEl.style.display !== 'none' ||
+    curlModalEl.style.display !== 'none' ||
+    codeModalEl.style.display !== 'none' ||
+    swaggerModalEl.style.display !== 'none' ||
+    cmdModalEl.style.display !== 'none' ||
+    exportProjModalEl.style.display !== 'none'
+  ) {
+    if (e.key === 'Escape' && envModalEl.style.display !== 'none') {
+      closeEnvModal();
+    } else if (e.key === 'Escape' && qeModalEl.style.display !== 'none') {
+      closeQuickExtractModal();
+    } else if (e.key === 'Escape' && curlModalEl.style.display !== 'none') {
+      closeCurlModal();
+    } else if (e.key === 'Escape' && codeModalEl.style.display !== 'none') {
+      closeCodeModal();
+    } else if (e.key === 'Escape' && swaggerModalEl.style.display !== 'none') {
+      closeSwaggerModal();
+    } else if (e.key === 'Escape' && cmdModalEl.style.display !== 'none') {
+      closeCommandPalette();
+    } else if (e.key === 'Escape' && exportProjModalEl.style.display !== 'none') {
+      closeExportProjectModal();
+    }
+    return;
+  }
+  if (e.ctrlKey && e.key === 'Enter') {
+    e.preventDefault();
+    void handleSendRequest();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    void handleSaveRequest();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 'n') {
+    e.preventDefault();
+    createNewTab();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openCommandPalette();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    openResponseSearch();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 'w') {
+    e.preventDefault();
+    closeTab(getActiveTab().tabId);
+  }
+});
+
+// Options Popover & Fast Tooltip
+btnReqOptionsEl.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const isOpen = optionsPopoverEl.style.display !== 'none';
+  optionsPopoverEl.style.display = isOpen ? 'none' : 'flex';
+});
+
+optionsPopoverEl.addEventListener('click', (e) => {
+  e.stopPropagation();
+});
+
+document.addEventListener('click', () => {
+  optionsPopoverEl.style.display = 'none';
+});
+
+btnClearCookiesEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  await invoke('clear_project_cookies', { projectId: proj.id });
+  btnClearCookiesEl.textContent = 'Cleared!';
+  setTimeout(() => {
+    btnClearCookiesEl.textContent = 'Clear';
+  }, 1000);
+});
+
+let uiTipTimer: number | null = null;
+let uiTipTarget: HTMLElement | null = null;
+
+function hideUiTooltip(): void {
+  if (uiTipTimer !== null) {
+    window.clearTimeout(uiTipTimer);
+    uiTipTimer = null;
+  }
+  uiTipTarget = null;
+  uiTooltipEl.style.display = 'none';
+}
+
+document.addEventListener('mouseover', (e) => {
+  const target = (e.target as HTMLElement | null)?.closest('[data-tip]') as HTMLElement | null;
+  if (!target) return;
+  if (target === uiTipTarget) return;
+  hideUiTooltip();
+  const text = target.getAttribute('data-tip');
+  if (!text) return;
+  uiTipTarget = target;
+  uiTipTimer = window.setTimeout(() => {
+    uiTooltipEl.textContent = text;
+    uiTooltipEl.style.display = 'block';
+    const rect = target.getBoundingClientRect();
+    const tipRect = uiTooltipEl.getBoundingClientRect();
+    const left = Math.min(
+      Math.max(8, rect.left + rect.width / 2 - tipRect.width / 2),
+      window.innerWidth - tipRect.width - 8
+    );
+    const top =
+      rect.bottom + tipRect.height + 10 > window.innerHeight
+        ? rect.top - tipRect.height - 6
+        : rect.bottom + 6;
+    uiTooltipEl.style.left = `${left}px`;
+    uiTooltipEl.style.top = `${Math.max(6, top)}px`;
+  }, 150);
+});
+
+document.addEventListener('mouseout', (e) => {
+  if (!uiTipTarget) return;
+  const rel = e.relatedTarget as HTMLElement | null;
+  if (!rel || !uiTipTarget.contains(rel)) {
+    hideUiTooltip();
+  }
+});
+
+document.addEventListener('mousedown', hideUiTooltip);
+
+// Unsaved Changes Confirmation on Window Close
+let isForceClosing = false;
+
+interface DirtyTabInfo {
+  proj: Project;
+  tab: OpenTab;
+  draft: RequestDraft;
+}
+
+function collectDirtyTabsAcrossProjects(): DirtyTabInfo[] {
+  const dirty: DirtyTabInfo[] = [];
+  const activeProj = getActiveProject();
+  if (tabsByProject[activeProj.id]) {
+    syncCurrentDraftToTab();
+  }
+  workspace.projects.forEach((proj) => {
+    const store = tabsByProject[proj.id];
+    if (!store) return;
+    store.tabs.forEach((tab) => {
+      if (isDraftDirty(tab.draft, proj)) {
+        dirty.push({ proj, tab, draft: tab.draft });
+      }
+    });
+  });
+  return dirty;
+}
+
+let unsavedModalMode: 'app' | 'tab' = 'app';
+let unsavedClosingTabId: string | null = null;
+let unsavedDirtyQueue: DirtyTabInfo[] = [];
+
+function saveSingleTabDraft(proj: Project, tab: OpenTab, draft: RequestDraft): void {
+  const savedCopy = structuredClone(draft);
+  if (!savedCopy.name.trim()) {
+    savedCopy.name = savedCopy.url.trim() || 'Untitled Request';
+  }
+  savedCopy.updatedAt = Date.now();
+  const existingIdx = proj.saved.findIndex((s) => s.id === savedCopy.id);
+  if (existingIdx >= 0) {
+    proj.saved[existingIdx] = savedCopy;
+  } else {
+    proj.saved.unshift(savedCopy);
+  }
+  tab.draft = structuredClone(savedCopy);
+  if (currentDraft.id === savedCopy.id) {
+    currentDraft.name = savedCopy.name;
+  }
+}
+
+function discardSingleTabDraft(proj: Project, tab: OpenTab): void {
+  const saved = proj.saved.find((s) => s.id === tab.draft.id);
+  const store = getProjectTabStore(proj.id);
+  if (saved) {
+    tab.draft = structuredClone(saved);
+    if (proj.id === getActiveProject().id && store.activeTabId === tab.tabId) {
+      loadDraftIntoUi(tab.draft);
+    }
+    return;
+  }
+
+  // Unsaved new tab
+  if (store.tabs.length === 1) {
+    const fresh = createEmptyDraft();
+    store.tabs[0] = {
+      tabId: uid(),
+      draft: fresh,
+      response: null,
+      error: null,
+      extractedVars: [],
+      isSending: false,
+    };
+    store.activeTabId = store.tabs[0].tabId;
+    if (proj.id === getActiveProject().id) {
+      lastResponse = null;
+      loadDraftIntoUi(fresh);
+      renderResponse();
+    }
+  } else {
+    const idx = store.tabs.findIndex((t) => t.tabId === tab.tabId);
+    if (idx !== -1) {
+      const wasActive = store.activeTabId === tab.tabId;
+      store.tabs.splice(idx, 1);
+      if (wasActive) {
+        const nextTab = store.tabs[Math.min(idx, store.tabs.length - 1)];
+        store.activeTabId = nextTab.tabId;
+        if (proj.id === getActiveProject().id) {
+          lastResponse = nextTab.response;
+          loadDraftIntoUi(nextTab.draft);
+          renderResponse();
+        }
+      }
+    }
+  }
+}
+
+function closeUnsavedModal(): void {
+  unsavedModalEl.style.display = 'none';
+  unsavedClosingTabId = null;
+  unsavedDirtyQueue = [];
+}
+
+function renderUnsavedList(): void {
+  unsavedListEl.innerHTML = '';
+  const discardAllBtn = $<HTMLButtonElement>('unsaved-discard-all');
+  const keepExitBtn = $<HTMLButtonElement>('unsaved-keep-exit');
+  const saveAllBtn = $<HTMLButtonElement>('unsaved-save-all');
+  discardAllBtn.textContent = unsavedModalMode === 'tab' ? 'Discard' : 'Discard All';
+  saveAllBtn.textContent = unsavedModalMode === 'tab' ? 'Save' : 'Save All';
+  keepExitBtn.style.display = unsavedModalMode === 'app' ? 'inline-block' : 'none';
+
+  unsavedDirtyQueue.forEach((entry, idx) => {
+    const { proj, tab, draft } = entry;
+    const li = document.createElement('li');
+
+    const m = document.createElement('span');
+    m.className = `method-tag method-${draft.method}`;
+    m.textContent = draft.method;
+
+    const label = document.createElement('span');
+    label.className = 'unsaved-row-label';
+    label.textContent =
+      unsavedModalMode === 'tab'
+        ? draft.name || draft.url || 'Untitled Request'
+        : `${draft.name || draft.url || 'Untitled Request'} (${proj.name})`;
+
+    li.append(m, label);
+
+    if (unsavedModalMode === 'app') {
+      const actions = document.createElement('span');
+      actions.className = 'unsaved-row-actions';
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'btn-secondary btn-xs';
+      saveBtn.textContent = 'Save';
+      saveBtn.addEventListener('click', async () => {
+        saveSingleTabDraft(proj, tab, draft);
+        unsavedDirtyQueue.splice(idx, 1);
+        renderSidebar();
+        renderRequestTabs();
+        if (unsavedDirtyQueue.length === 0) {
+          closeUnsavedModal();
+          isForceClosing = true;
+          await persistWorkspace();
+          await getCurrentWindow().destroy();
+        } else {
+          renderUnsavedList();
+        }
+      });
+
+      const discardBtn = document.createElement('button');
+      discardBtn.className = 'btn-ghost btn-xs text-red';
+      discardBtn.textContent = 'Discard';
+      discardBtn.addEventListener('click', async () => {
+        discardSingleTabDraft(proj, tab);
+        unsavedDirtyQueue.splice(idx, 1);
+        renderSidebar();
+        renderRequestTabs();
+        if (unsavedDirtyQueue.length === 0) {
+          closeUnsavedModal();
+          isForceClosing = true;
+          await persistWorkspace();
+          await getCurrentWindow().destroy();
+        } else {
+          renderUnsavedList();
+        }
+      });
+
+      actions.append(saveBtn, discardBtn);
+      li.appendChild(actions);
+    }
+
+    unsavedListEl.appendChild(li);
+  });
+}
+
+function openUnsavedModal(
+  dirtyItems: DirtyTabInfo[],
+  mode: 'app' | 'tab' = 'app',
+  closingTabId: string | null = null
+): void {
+  unsavedModalMode = mode;
+  unsavedClosingTabId = closingTabId;
+  unsavedDirtyQueue = [...dirtyItems];
+  renderUnsavedList();
+  unsavedModalEl.style.display = 'flex';
+}
+
+$<HTMLButtonElement>('unsaved-close').addEventListener('click', closeUnsavedModal);
+$<HTMLButtonElement>('unsaved-cancel').addEventListener('click', closeUnsavedModal);
+
+$<HTMLButtonElement>('unsaved-keep-exit').addEventListener('click', async () => {
+  closeUnsavedModal();
+  isForceClosing = true;
+  await persistWorkspace();
+  await getCurrentWindow().destroy();
+});
+
+$<HTMLButtonElement>('unsaved-discard-all').addEventListener('click', async () => {
+  if (unsavedModalMode === 'tab' && unsavedClosingTabId) {
+    const closingId = unsavedClosingTabId;
+    closeUnsavedModal();
+    forceCloseTab(closingId);
+    return;
+  }
+
+  unsavedDirtyQueue.forEach(({ proj, tab }) => {
+    discardSingleTabDraft(proj, tab);
+  });
+  closeUnsavedModal();
+  isForceClosing = true;
+  await persistWorkspace();
+  await getCurrentWindow().destroy();
+});
+
+$<HTMLButtonElement>('unsaved-save-all').addEventListener('click', async () => {
+  if (unsavedModalMode === 'tab' && unsavedClosingTabId) {
+    const closingId = unsavedClosingTabId;
+    const entry = unsavedDirtyQueue[0];
+    if (entry) {
+      saveSingleTabDraft(entry.proj, entry.tab, entry.draft);
+    }
+    closeUnsavedModal();
+    renderSidebar();
+    forceCloseTab(closingId);
+    return;
+  }
+
+  unsavedDirtyQueue.forEach(({ proj, tab, draft }) => {
+    saveSingleTabDraft(proj, tab, draft);
+  });
+  closeUnsavedModal();
+  isForceClosing = true;
+  await persistWorkspace();
+  await getCurrentWindow().destroy();
+});
+
+void getCurrentWindow().onCloseRequested(async (event) => {
+  if (isForceClosing) return;
+  const dirtyItems = collectDirtyTabsAcrossProjects();
+  if (dirtyItems.length === 0) {
+    isForceClosing = true;
+    await persistWorkspace();
+    return;
+  }
+  event.preventDefault();
+  openUnsavedModal(dirtyItems);
+});
+
+// Init
+applySplitLayout(localStorage.getItem('litepost_layout') === 'horizontal');
+attachEnvVarInteraction(reqUrlEl);
+attachEnvVarInteraction(bodyEditorEl);
+attachEnvVarInteraction(authBearerTokenEl);
+attachEnvVarInteraction(authBasicUserEl);
+loadDraftIntoUi(getActiveTab().draft);
+renderProjectAndEnvSelectors();
+renderRequestTabs();
+void loadWorkspace();

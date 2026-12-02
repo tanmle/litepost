@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LitePost</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <div class="brand">
+            <span class="brand-dot"></span>
+            <span>LitePost</span>
+          </div>
+          <div class="sidebar-header-actions">
+            <button id="btn-import-swagger" class="btn-ghost btn-sm" data-tip="Import Swagger / OpenAPI JSON">Swagger</button>
+            <button id="btn-import-curl" class="btn-ghost btn-sm" data-tip="Import cURL command (CMD / Bash)">cURL</button>
+            <button id="btn-new-request" class="btn-ghost btn-sm" data-tip="New Request Tab (Ctrl+N)">+ New</button>
+          </div>
+        </div>
+
+        <div class="project-bar">
+          <select id="project-select" class="select-sm project-select" data-tip="Switch Active Project"></select>
+          <button id="btn-add-project" class="btn-ghost btn-xs" data-tip="Create New Project">+</button>
+          <button id="btn-rename-project" class="btn-ghost btn-xs" data-tip="Rename Current Project">✎</button>
+          <button id="btn-delete-project" class="btn-ghost btn-xs" data-tip="Delete Current Project">×</button>
+          <button id="btn-export-project" class="btn-ghost btn-xs" data-tip="Export Project (.litepost.json)">⬇</button>
+          <button id="btn-import-project" class="btn-ghost btn-xs" data-tip="Import Project (.litepost.json)">⬆</button>
+          <input id="import-project-file" type="file" accept=".json,.litepost.json" style="display:none" />
+        </div>
+
+        <div class="sidebar-tabs">
+          <button class="sidebar-tab active" data-sidebar-tab="saved">Saved <span id="saved-count" class="badge-count">0</span></button>
+          <button class="sidebar-tab" data-sidebar-tab="history">History <span id="history-count" class="badge-count">0</span></button>
+        </div>
+
+        <div class="sidebar-toolbar">
+          <input id="sidebar-search" type="text" class="input-search" placeholder="Filter requests..." />
+          <button id="btn-add-folder" class="btn-ghost btn-xs" title="New Folder">+ Folder</button>
+          <button id="btn-clear-sidebar" class="btn-ghost btn-xs" title="Clear History" style="display: none;">Clear</button>
+        </div>
+
+        <div id="sidebar-list" class="sidebar-list"></div>
+      </aside>
+
+      <main class="workspace">
+        <div class="workspace-top-bar">
+          <div id="request-tabs-bar" class="request-tabs-bar"></div>
+          <div class="workspace-top-tools">
+            <div class="env-bar" data-tip="Active Environment for {{var}}">
+              <select id="env-select" class="select-sm env-select"></select>
+              <button id="btn-manage-env" class="btn-secondary btn-xs" data-tip="Manage Environments & Variables">Env</button>
+            </div>
+            <button id="btn-toggle-layout" class="btn-ghost btn-xs" data-tip="Toggle Split Layout (Vertical / Horizontal)">⬓</button>
+            <div class="options-wrap">
+              <button id="btn-req-options" class="btn-ghost btn-xs" data-tip="Request & Project Options (Timeout, Cookies, SSL)">
+                ⚙ <span id="options-badge-dot" class="options-dot" style="display:none"></span>
+              </button>
+              <div id="options-popover" class="options-popover" style="display:none">
+                <div class="opt-row">
+                  <span class="opt-label">Timeout</span>
+                  <div class="timeout-wrap">
+                    <input id="req-timeout" type="number" min="1" max="300" value="30" />
+                    <span>s</span>
+                  </div>
+                </div>
+                <div class="opt-row">
+                  <span class="opt-label">Cookie Jar</span>
+                  <div class="opt-actions">
+                    <button id="btn-cookies" class="btn-secondary btn-xs" data-tip="Auto-save and send Set-Cookie per Project">Cookies: Off</button>
+                    <button id="btn-clear-cookies" class="btn-ghost btn-xs" data-tip="Clear saved cookies for this Project">Clear</button>
+                  </div>
+                </div>
+                <div class="opt-row">
+                  <span class="opt-label">SSL Verify</span>
+                  <button id="btn-ssl" class="btn-secondary btn-xs" data-tip="Toggle Ignore SSL for self-signed localhost/LAN certs">SSL: On</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <header class="request-bar">
+          <select id="req-method" class="method-select method-GET" data-tip="HTTP Method">
+            <option value="GET">GET</option>
+            <option value="POST">POST</option>
+            <option value="PUT">PUT</option>
+            <option value="PATCH">PATCH</option>
+            <option value="DELETE">DELETE</option>
+            <option value="HEAD">HEAD</option>
+            <option value="OPTIONS">OPTIONS</option>
+          </select>
+
+          <div class="url-editor-wrap">
+            <pre id="url-highlight" class="url-highlight" aria-hidden="true"></pre>
+            <input
+              id="req-url"
+              type="text"
+              class="url-input"
+              placeholder="https://api.example.com/v1/resource or {{base_url}}/users (paste cURL here)"
+              spellcheck="false"
+            />
+          </div>
+
+          <button id="btn-code-snippet" class="btn-secondary" data-tip="Export Request as cURL / fetch / PowerShell">&lt;/&gt;</button>
+          <button id="btn-save" class="btn-secondary" data-tip="Save Request (Ctrl+S)">Save</button>
+          <button id="btn-send" class="btn-primary" data-tip="Send Request (Ctrl+Enter)">Send</button>
+        </header>
+
+        <section id="split-panes" class="split-panes">
+          <!-- Request Panel -->
+          <div class="pane request-pane">
+            <div class="pane-tabs">
+              <button class="pane-tab active" data-req-tab="params">Params <span id="params-count" class="tab-pill"></span></button>
+              <button class="pane-tab" data-req-tab="headers">Headers <span id="headers-count" class="tab-pill"></span></button>
+              <button class="pane-tab" data-req-tab="body">Body <span id="body-indicator" class="tab-dot" style="display:none"></span></button>
+              <button class="pane-tab" data-req-tab="auth">Auth <span id="auth-indicator" class="tab-dot" style="display:none"></span></button>
+              <button class="pane-tab" data-req-tab="extract">Extract <span id="extract-count" class="tab-pill"></span></button>
+            </div>
+
+            <div class="pane-content">
+              <div id="tab-params" class="tab-panel active">
+                <div id="params-table" class="kv-table"></div>
+                <button id="btn-add-param" class="btn-ghost btn-sm mt-8">+ Add Param</button>
+              </div>
+
+              <div id="tab-headers" class="tab-panel">
+                <div id="headers-table" class="kv-table"></div>
+                <button id="btn-add-header" class="btn-ghost btn-sm mt-8">+ Add Header</button>
+              </div>
+
+              <div id="tab-body" class="tab-panel">
+                <div class="body-toolbar">
+                  <div class="radio-group" id="body-type-group">
+                    <label><input type="radio" name="body-type" value="none" checked /> None</label>
+                    <label><input type="radio" name="body-type" value="json" /> JSON</label>
+                    <label><input type="radio" name="body-type" value="raw" /> Raw</label>
+                    <label><input type="radio" name="body-type" value="urlencoded" /> x-www-form-urlencoded</label>
+                    <label><input type="radio" name="body-type" value="multipart" /> form-data</label>
+                  </div>
+                  <div class="body-actions">
+                    <input id="raw-content-type" type="text" class="input-sm" value="text/plain" placeholder="Content-Type" style="display:none" />
+                    <button id="btn-format-json" class="btn-ghost btn-xs" style="display:none">Format JSON</button>
+                  </div>
+                </div>
+                <div id="body-none-msg" class="empty-hint">This request does not have a body.</div>
+                <div id="body-editor-wrap" class="json-editor-wrap" style="display:none">
+                  <pre id="body-highlight" class="code-highlight" aria-hidden="true"></pre>
+                  <textarea id="body-editor" class="code-editor" spellcheck="false" placeholder='{"key": "value"}'></textarea>
+                </div>
+                <div id="body-urlencoded-wrap" style="display:none">
+                  <div id="urlencoded-table" class="kv-table"></div>
+                  <button id="btn-add-form" class="btn-ghost btn-sm mt-8">+ Add Field</button>
+                </div>
+                <div id="body-multipart-wrap" style="display:none">
+                  <div id="multipart-table" class="kv-table"></div>
+                  <button id="btn-add-multipart" class="btn-ghost btn-sm mt-8">+ Add Field</button>
+                </div>
+              </div>
+
+              <div id="tab-auth" class="tab-panel">
+                <div class="auth-row">
+                  <label for="auth-type">Auth Type</label>
+                  <select id="auth-type" class="select-sm">
+                    <option value="none">No Auth</option>
+                    <option value="bearer">Bearer Token</option>
+                    <option value="basic">Basic Auth</option>
+                  </select>
+                </div>
+                <div id="auth-bearer-fields" class="auth-fields" style="display:none">
+                  <label>Token</label>
+                  <div class="inline-hl-wrap">
+                    <pre id="auth-bearer-highlight" class="inline-hl-pre" aria-hidden="true"></pre>
+                    <input id="auth-bearer-token" type="text" class="input-full inline-hl-input" placeholder="Paste bearer token or {{token}}..." spellcheck="false" />
+                  </div>
+                </div>
+                <div id="auth-basic-fields" class="auth-fields" style="display:none">
+                  <label>Username</label>
+                  <div class="inline-hl-wrap">
+                    <pre id="auth-basic-user-highlight" class="inline-hl-pre" aria-hidden="true"></pre>
+                    <input id="auth-basic-user" type="text" class="input-full inline-hl-input" placeholder="Username or {{username}}" spellcheck="false" />
+                  </div>
+                  <label>Password</label>
+                  <input id="auth-basic-pass" type="password" class="input-full" placeholder="Password" />
+                </div>
+              </div>
+
+              <div id="tab-extract" class="tab-panel">
+                <div class="extract-hint">
+                  Extract values from JSON response into the active Environment after request completes (e.g. <code>data.token</code>, <code>$.items[0].id</code>).
+                </div>
+                <div id="extract-table" class="kv-table"></div>
+                <button id="btn-add-extract" class="btn-ghost btn-sm mt-8">+ Add Rule</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Response Panel -->
+          <div class="pane response-pane">
+            <div class="response-header">
+              <div class="pane-tabs">
+                <button class="pane-tab active" data-res-tab="body">Response Body</button>
+                <button class="pane-tab" data-res-tab="headers">Response Headers <span id="res-headers-count" class="tab-pill"></span></button>
+                <button class="pane-tab" data-res-tab="extracted">Extracted <span id="res-extracted-count" class="tab-pill"></span></button>
+              </div>
+              <div id="res-meta" class="res-meta" style="display:none">
+                <span id="res-extracted" class="extracted-badge" style="display:none"></span>
+                <span id="res-status" class="status-badge">200 OK</span>
+                <span class="meta-item">Time: <strong id="res-time">0 ms</strong></span>
+                <span class="meta-item">Size: <strong id="res-size">0 B</strong></span>
+              </div>
+            </div>
+
+            <div class="pane-content response-content">
+              <div id="res-empty" class="res-empty">
+                <p>Enter a URL and press <strong>Send</strong> (or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>).</p>
+                <button id="btn-try-sample" class="btn-secondary btn-sm">Try sample GET request</button>
+              </div>
+
+              <div id="res-loading" class="res-empty" style="display:none">
+                <div class="spinner"></div>
+                <p>Sending request...</p>
+              </div>
+
+              <div id="res-error" class="res-error" style="display:none"></div>
+
+              <div id="res-tab-body" class="res-tab-panel active" style="display:none">
+                <div class="res-body-toolbar">
+                  <div class="res-body-left">
+                    <div class="view-toggle">
+                      <button id="btn-view-pretty" class="btn-toggle active">Pretty</button>
+                      <button id="btn-view-raw" class="btn-toggle">Raw</button>
+                    </div>
+                    <button id="btn-expand-all" class="btn-ghost btn-xs" style="display:none">Expand All</button>
+                    <button id="btn-collapse-all" class="btn-ghost btn-xs" style="display:none">Collapse All</button>
+                  </div>
+                  <div class="res-body-right">
+                    <div id="res-search-bar" class="res-search-bar" style="display:none">
+                      <input id="res-search-input" type="text" class="input-sm res-search-input" placeholder="Find in response..." spellcheck="false" />
+                      <span id="res-search-count" class="res-search-count">0/0</span>
+                      <button id="btn-res-prev" class="btn-ghost btn-xs" title="Previous (Shift+Enter)">↑</button>
+                      <button id="btn-res-next" class="btn-ghost btn-xs" title="Next (Enter)">↓</button>
+                      <button id="btn-res-search-close" class="btn-ghost btn-xs" title="Close (Esc)">×</button>
+                    </div>
+                    <button id="btn-res-find" class="btn-ghost btn-xs" title="Find in Response (Ctrl+F)">Find</button>
+                    <button id="btn-pin-res" class="btn-ghost btn-xs" title="Pin current response as baseline for Diff">Pin</button>
+                    <button id="btn-diff-res" class="btn-ghost btn-xs" title="Compare with Pinned response" style="display:none">Diff</button>
+                    <button id="btn-save-res" class="btn-ghost btn-xs" title="Save response to file">Save</button>
+                    <button id="btn-copy-res" class="btn-ghost btn-xs">Copy</button>
+                  </div>
+                </div>
+                <div id="res-json-tree" class="res-code json-tree" style="display:none"></div>
+                <div id="res-diff-output" class="res-code diff-view" style="display:none"></div>
+                <pre id="res-body-output" class="res-code"></pre>
+              </div>
+
+              <div id="res-tab-headers" class="res-tab-panel" style="display:none">
+                <table class="res-headers-table">
+                  <thead>
+                    <tr><th>Header</th><th>Value</th></tr>
+                  </thead>
+                  <tbody id="res-headers-tbody"></tbody>
+                </table>
+              </div>
+
+              <div id="res-tab-extracted" class="res-tab-panel" style="display:none">
+                <div id="res-extracted-empty" class="empty-hint" style="display:none">
+                  No variables extracted for this response. Add rules in the <strong>Extract</strong> tab above.
+                </div>
+                <table id="res-extracted-table" class="res-headers-table extracted-table">
+                  <thead>
+                    <tr><th>Env Variable</th><th>JSON Path</th><th>Extracted Value</th></tr>
+                  </thead>
+                  <tbody id="res-extracted-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Prompt Modal (Project name / Save name) -->
+    <div id="prompt-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h3 id="prompt-modal-title">Title</h3>
+          <button id="prompt-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <input id="prompt-modal-input" type="text" class="input-full" placeholder="Enter name..." />
+        </div>
+        <div class="modal-footer">
+          <button id="prompt-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="prompt-modal-ok" class="btn-primary btn-sm">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Environment Manager Modal -->
+    <div id="env-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-lg">
+        <div class="modal-header">
+          <h3>Environments — <span id="env-modal-project-name">Project</span></h3>
+          <button id="env-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="env-modal-layout">
+          <div class="env-modal-sidebar">
+            <div class="env-modal-sidebar-top">
+              <span>Environments</span>
+              <button id="btn-add-env" class="btn-ghost btn-xs">+ Add</button>
+            </div>
+            <div id="env-modal-list" class="env-modal-list"></div>
+          </div>
+          <div class="env-modal-editor">
+            <div id="env-editor-empty" class="empty-hint" style="padding: 32px 16px;">
+              Select or create an environment to configure variables (use <code>{{key}}</code> in URL, headers, auth, or body).
+            </div>
+            <div id="env-editor-body" style="display:none; flex-direction:column; height:100%;">
+              <div class="env-editor-header">
+                <input id="env-name-input" type="text" class="input-full" placeholder="Environment name" />
+                <button id="btn-delete-env" class="btn-ghost btn-xs text-red">Delete</button>
+              </div>
+              <div class="env-vars-scroll">
+                <div id="env-vars-table" class="kv-table"></div>
+                <button id="btn-add-env-var" class="btn-ghost btn-sm mt-8">+ Add Variable</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="env-hint">Tip: Reference variables as <code>{{base_url}}</code></span>
+          <button id="env-modal-done" class="btn-primary btn-sm">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating Env Var Tooltip -->
+    <div id="env-tooltip" class="env-tooltip" style="display:none"></div>
+
+    <!-- Env Var Autocomplete Popup -->
+    <div id="env-ac-popup" class="env-ac-popup" style="display:none"></div>
+
+    <!-- Quick Extract Modal -->
+    <div id="quick-extract-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h3>Extract to Environment</h3>
+          <button id="qe-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <label class="qe-label">JSON Path</label>
+          <input id="qe-path-input" type="text" class="input-full" spellcheck="false" />
+          <label class="qe-label">Value Preview</label>
+          <div id="qe-value-preview" class="qe-preview"></div>
+          <label class="qe-label">Env Variable Name</label>
+          <input id="qe-var-input" type="text" class="input-full" placeholder="e.g. token" spellcheck="false" />
+          <label class="qe-check">
+            <input id="qe-add-rule-cb" type="checkbox" checked />
+            <span>Also add to <strong>Extract</strong> rules for future requests</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="qe-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="qe-modal-save" class="btn-primary btn-sm">Save to Env</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Import cURL Modal -->
+    <div id="curl-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-md">
+        <div class="modal-header">
+          <h3>Import cURL (Bash / Windows CMD)</h3>
+          <button id="curl-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <textarea
+            id="curl-input"
+            class="code-editor curl-textarea"
+            spellcheck="false"
+            placeholder="Paste curl command here (or paste directly into the URL bar)..."
+          ></textarea>
+          <label class="qe-check">
+            <input id="curl-filter-cb" type="checkbox" checked />
+            <span>Filter browser noise headers (sec-ch-ua, Sec-Fetch-*, User-Agent, Origin, Referer...)</span>
+          </label>
+          <label class="qe-check">
+            <input id="curl-replace-env-cb" type="checkbox" checked />
+            <span>Replace matching URL/Token values with active Environment variables (<code>{{var}}</code>)</span>
+          </label>
+          <div id="curl-error" class="res-error" style="display:none"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="curl-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="curl-modal-import" class="btn-primary btn-sm">Import Request</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Code Snippet Export Modal -->
+    <div id="code-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-md">
+        <div class="modal-header">
+          <h3>Export Request Code</h3>
+          <button id="code-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="pane-tabs">
+          <button class="pane-tab active" data-code-fmt="curl">cURL</button>
+          <button class="pane-tab" data-code-fmt="fetch">fetch (JS)</button>
+          <button class="pane-tab" data-code-fmt="powershell">PowerShell</button>
+        </div>
+        <div class="modal-body">
+          <pre id="code-output" class="res-code" style="min-height: 200px; max-height: 320px;"></pre>
+          <label class="qe-check">
+            <input id="code-resolve-cb" type="checkbox" checked />
+            <span>Resolve environment variables (<code>{{var}}</code>)</span>
+          </label>
+          <label class="qe-check">
+            <input id="code-mask-secrets-cb" type="checkbox" checked />
+            <span>Hide Secret variable values (🔒)</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="code-modal-done" class="btn-ghost btn-sm">Close</button>
+          <button id="code-modal-copy" class="btn-primary btn-sm">Copy Code</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Import Swagger / OpenAPI Modal -->
+    <div id="swagger-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-md">
+        <div class="modal-header">
+          <h3>Import Swagger / OpenAPI JSON</h3>
+          <button id="swagger-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="auth-row" style="margin-bottom: 6px; gap: 6px;">
+            <input id="swagger-url-input" type="text" class="input-full" placeholder="https://api.example.com/swagger/v1/swagger.json" spellcheck="false" />
+            <button id="btn-fetch-swagger" class="btn-secondary btn-sm">Fetch</button>
+            <input id="swagger-file-input" type="file" accept=".json" style="display:none" />
+            <button id="btn-pick-swagger-file" class="btn-secondary btn-sm">File</button>
+          </div>
+          <textarea
+            id="swagger-json-input"
+            class="code-editor curl-textarea"
+            spellcheck="false"
+            placeholder="Or paste swagger.json / openapi.json content here..."
+          ></textarea>
+          <label class="qe-check">
+            <input id="swagger-new-project-cb" type="checkbox" checked />
+            <span>Create as a new Project (with <code>{{base_url}}</code> in Environment)</span>
+          </label>
+          <div id="swagger-error" class="res-error" style="display:none"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="swagger-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="swagger-modal-import" class="btn-primary btn-sm">Import Endpoints</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command Palette (Ctrl+K) -->
+    <div id="cmd-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card cmd-card">
+        <div class="cmd-search-wrap">
+          <input id="cmd-input" type="text" class="cmd-input" placeholder="Search saved requests in project (Ctrl+K)..." spellcheck="false" />
+        </div>
+        <div id="cmd-list" class="cmd-list"></div>
+      </div>
+    </div>
+
+    <!-- Sidebar Context Menu -->
+    <div id="sb-context-menu" class="context-menu" style="display:none"></div>
+
+    <!-- Export Project Modal -->
+    <div id="export-proj-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h3>Export Project</h3>
+          <button id="export-proj-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <div style="font-size:12.5px; color: var(--text-muted);">
+            Export <strong id="export-proj-name" style="color: var(--text)"></strong> (Folders, Saved Requests, Environments) to a single <code>.litepost.json</code> file.
+          </div>
+          <label class="qe-check" style="margin-top: 8px;">
+            <input id="export-include-env-cb" type="checkbox" checked />
+            <span>Include normal Environment values</span>
+          </label>
+          <label class="qe-check">
+            <input id="export-include-secrets-cb" type="checkbox" />
+            <span>Include Secret variable values (🔒)</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="export-proj-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="export-proj-confirm" class="btn-primary btn-sm">Export File</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fast Custom UI Tooltip -->
+    <div id="ui-tooltip" class="ui-tooltip" style="display:none"></div>
+
+    <!-- Unsaved Changes Modal -->
+    <div id="unsaved-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h3>Unsaved Changes</h3>
+          <button id="unsaved-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <div style="font-size:12.5px; color: var(--text-muted);">
+            You have unsaved changes in the following tabs:
+          </div>
+          <ul id="unsaved-list" class="unsaved-list"></ul>
+        </div>
+        <div class="modal-footer" style="justify-content: space-between; gap: 8px;">
+          <button id="unsaved-discard-all" class="btn-danger btn-sm">Discard All</button>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button id="unsaved-cancel" class="btn-ghost btn-sm">Cancel</button>
+            <button id="unsaved-keep-exit" class="btn-secondary btn-sm" data-tip="Exit now and keep unsaved drafts for next session">Keep &amp; Exit</button>
+            <button id="unsaved-save-all" class="btn-primary btn-sm">Save All</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

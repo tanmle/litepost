@@ -1,0 +1,90 @@
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
+
+export interface KeyValueRow {
+  key: string;
+  value: string;
+  enabled: boolean;
+  isSecret?: boolean;
+}
+
+export type AuthConfig =
+  | { type: 'none' }
+  | { type: 'bearer'; token: string }
+  | { type: 'basic'; username: string; password: string };
+
+export interface MultipartFieldRow {
+  id: string;
+  key: string;
+  value: string;
+  fieldType: 'text' | 'file';
+  fileName?: string;
+  enabled: boolean;
+}
+
+export type BodyConfig =
+  | { type: 'none' }
+  | { type: 'json'; content: string }
+  | { type: 'raw'; content: string; content_type: string }
+  | { type: 'urlencoded'; fields: KeyValueRow[] }
+  | { type: 'multipart'; fields: MultipartFieldRow[] };
+
+export interface ExtractRule {
+  envVar: string;
+  jsonPath: string;
+  enabled: boolean;
+}
+
+export interface RequestDraft {
+  id: string;
+  name: string;
+  folder?: string;
+  method: HttpMethod;
+  url: string;
+  params: KeyValueRow[];
+  headers: KeyValueRow[];
+  auth: AuthConfig;
+  body: BodyConfig;
+  extracts?: ExtractRule[];
+  timeout_ms: number;
+  lastStatus?: number;
+  lastDurationMs?: number;
+  updatedAt: number;
+}
+
+export interface HttpResponsePayload {
+  status: number;
+  status_text: string;
+  duration_ms: number;
+  size_bytes: number;
+  headers: KeyValueRow[];
+  body: string;
+  is_json: boolean;
+}
+
+export interface EnvironmentConfig {
+  id: string;
+  name: string;
+  variables: KeyValueRow[];
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  environments: EnvironmentConfig[];
+  activeEnvId: string | null;
+  folders?: string[];
+  collapsedFolders?: string[];
+  openTabs?: RequestDraft[];
+  activeTabIndex?: number;
+  useCookies?: boolean;
+  ignoreSsl?: boolean;
+  saved: RequestDraft[];
+  history: RequestDraft[];
+}
+
+export interface WorkspaceData {
+  activeProjectId: string;
+  projects: Project[];
+  history?: RequestDraft[];
+  saved?: RequestDraft[];
+}
