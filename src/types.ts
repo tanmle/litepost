@@ -74,6 +74,7 @@ export interface Project {
   activeEnvId: string | null;
   folders?: string[];
   collapsedFolders?: string[];
+  folderRunOrder?: Record<string, string[]>;
   openTabs?: RequestDraft[];
   activeTabIndex?: number;
   useCookies?: boolean;

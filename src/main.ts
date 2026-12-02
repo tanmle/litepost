@@ -1770,9 +1770,44 @@ function createSidebarItemRow(item: RequestDraft, proj: Project): HTMLDivElement
     });
     row.addEventListener('dragend', () => {
       draggingSavedId = null;
-      document.querySelectorAll('.drag-over, .drag-over-root').forEach((el) => {
-        el.classList.remove('drag-over', 'drag-over-root');
-      });
+      document
+        .querySelectorAll('.drag-over, .drag-over-root, .drag-insert-before, .drag-insert-after')
+        .forEach((el) => {
+          el.classList.remove('drag-over', 'drag-over-root', 'drag-insert-before', 'drag-insert-after');
+        });
+    });
+    row.addEventListener('dragover', (e) => {
+      if (!draggingSavedId || draggingSavedId === item.id) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = row.getBoundingClientRect();
+      const isBefore = e.clientY - rect.top < rect.height / 2;
+      row.classList.toggle('drag-insert-before', isBefore);
+      row.classList.toggle('drag-insert-after', !isBefore);
+    });
+    row.addEventListener('dragleave', () => {
+      row.classList.remove('drag-insert-before', 'drag-insert-after');
+    });
+    row.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const insertBefore = row.classList.contains('drag-insert-before');
+      row.classList.remove('drag-insert-before', 'drag-insert-after');
+      if (!draggingSavedId || draggingSavedId === item.id) return;
+      const fromIdx = proj.saved.findIndex((x) => x.id === draggingSavedId);
+      if (fromIdx === -1) return;
+      const [moved] = proj.saved.splice(fromIdx, 1);
+      if (item.folder) {
+        moved.folder = item.folder;
+      } else {
+        delete moved.folder;
+      }
+      const targetIdx = proj.saved.findIndex((x) => x.id === item.id);
+      const insertIdx = targetIdx === -1 ? proj.saved.length : insertBefore ? targetIdx : targetIdx + 1;
+      proj.saved.splice(insertIdx, 0, moved);
+      draggingSavedId = null;
+      renderSidebar();
+      await persistWorkspace();
     });
   }
 
@@ -1908,6 +1943,15 @@ function renderSidebar(): void {
     const actions = document.createElement('span');
     actions.className = 'sb-folder-actions';
 
+    const runBtn = document.createElement('button');
+    runBtn.className = 'btn-ghost btn-xs';
+    runBtn.textContent = '▶';
+    runBtn.setAttribute('data-tip', 'Run all requests in folder');
+    runBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openFolderRunner(folderName);
+    });
+
     const renameBtn = document.createElement('button');
     renameBtn.className = 'btn-ghost btn-xs';
     renameBtn.textContent = '✎';
@@ -1944,7 +1988,7 @@ function renderSidebar(): void {
       await persistWorkspace();
     });
 
-    actions.append(renameBtn, delBtn);
+    actions.append(runBtn, renameBtn, delBtn);
     header.append(arrow, nameEl, actions);
 
     header.addEventListener('click', async () => {
@@ -4155,7 +4199,8 @@ window.addEventListener('keydown', (e) => {
     codeModalEl.style.display !== 'none' ||
     swaggerModalEl.style.display !== 'none' ||
     cmdModalEl.style.display !== 'none' ||
-    exportProjModalEl.style.display !== 'none'
+    exportProjModalEl.style.display !== 'none' ||
+    runnerModalEl.style.display !== 'none'
   ) {
     if (e.key === 'Escape' && envModalEl.style.display !== 'none') {
       closeEnvModal();
@@ -4171,6 +4216,8 @@ window.addEventListener('keydown', (e) => {
       closeCommandPalette();
     } else if (e.key === 'Escape' && exportProjModalEl.style.display !== 'none') {
       closeExportProjectModal();
+    } else if (e.key === 'Escape' && runnerModalEl.style.display !== 'none') {
+      closeRunnerModal();
     }
     return;
   }
@@ -4513,6 +4560,343 @@ void getCurrentWindow().onCloseRequested(async (event) => {
   }
   event.preventDefault();
   openUnsavedModal(dirtyItems);
+});
+
+// Folder Runner Modal
+interface RunnerStep {
+  draft: RequestDraft;
+  enabled: boolean;
+  status: 'pending' | 'running' | 'pass' | 'fail';
+  statusCode?: number;
+  durationMs?: number;
+  sizeBytes?: number;
+  responseBody?: string;
+  isJson?: boolean;
+  errorMsg?: string;
+  extracted?: ExtractedItem[];
+}
+
+const runnerModalEl = $<HTMLDivElement>('runner-modal');
+const runnerFolderNameEl = $<HTMLSpanElement>('runner-folder-name');
+const runnerEnvNameEl = $<HTMLSpanElement>('runner-env-name');
+const runnerDelayInputEl = $<HTMLInputElement>('runner-delay-input');
+const runnerStopOnErrorEl = $<HTMLInputElement>('runner-stop-on-error');
+const runnerSaveOrderBtnEl = $<HTMLButtonElement>('runner-save-order');
+const runnerRunBtnEl = $<HTMLButtonElement>('runner-run-btn');
+const runnerSummaryEl = $<HTMLDivElement>('runner-summary');
+const runnerListEl = $<HTMLDivElement>('runner-list');
+const runnerDetailTitleEl = $<HTMLSpanElement>('runner-detail-title');
+const runnerOpenTabBtnEl = $<HTMLButtonElement>('runner-open-tab');
+const runnerDetailBodyEl = $<HTMLPreElement>('runner-detail-body');
+
+let runnerFolder = '';
+let runnerSteps: RunnerStep[] = [];
+let runnerSelectedIndex = -1;
+let runnerIsRunning = false;
+let runnerAbort = false;
+
+function getOrderedFolderItems(proj: Project, folderName: string): RequestDraft[] {
+  const items = proj.saved.filter((item) => item.folder === folderName);
+  const customOrder = proj.folderRunOrder?.[folderName];
+  if (!customOrder || customOrder.length === 0) return items;
+
+  const orderIndex = new Map<string, number>();
+  customOrder.forEach((id, idx) => orderIndex.set(id, idx));
+
+  return [...items].sort((a, b) => {
+    const ia = orderIndex.get(a.id);
+    const ib = orderIndex.get(b.id);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    return 0;
+  });
+}
+
+function renderRunnerSummary(totalMs?: number): void {
+  const enabledCount = runnerSteps.filter((s) => s.enabled).length;
+  const passed = runnerSteps.filter((s) => s.status === 'pass').length;
+  const failed = runnerSteps.filter((s) => s.status === 'fail').length;
+  const parts = [
+    `Steps: ${enabledCount}/${runnerSteps.length} enabled`,
+    `<span style="color:var(--success)">Passed: ${passed}</span>`,
+    `<span style="color:${failed > 0 ? 'var(--danger)' : 'inherit'}">Failed: ${failed}</span>`,
+  ];
+  if (totalMs !== undefined) {
+    parts.push(`Total Time: ${totalMs}ms`);
+  }
+  runnerSummaryEl.innerHTML = parts.join(' &nbsp;·&nbsp; ');
+}
+
+function renderRunnerDetail(): void {
+  const step = runnerSteps[runnerSelectedIndex];
+  if (!step) {
+    runnerDetailTitleEl.textContent = 'Select a step to inspect response';
+    runnerOpenTabBtnEl.classList.add('hidden');
+    runnerDetailBodyEl.textContent = 'Run the folder or click a completed step to view its response.';
+    return;
+  }
+
+  const label = step.draft.name || step.draft.url || 'Untitled Request';
+  runnerDetailTitleEl.textContent = `${step.draft.method} ${label}`;
+  runnerOpenTabBtnEl.classList.remove('hidden');
+
+  if (step.status === 'pending') {
+    runnerDetailBodyEl.textContent = 'Step has not run yet.';
+    return;
+  }
+  if (step.status === 'running') {
+    runnerDetailBodyEl.textContent = 'Sending request...';
+    return;
+  }
+  if (step.errorMsg) {
+    runnerDetailBodyEl.textContent = `Error: ${step.errorMsg}`;
+    return;
+  }
+
+  let prefixHtml = '';
+  if (step.extracted && step.extracted.length > 0) {
+    const varsText = step.extracted
+      .map((ex) => `${ex.envVar} = ${ex.value}`)
+      .join('\n');
+    prefixHtml = `<div style="padding:8px 12px; margin-bottom:8px; border-bottom:1px solid var(--border); color:var(--accent); font-size:12px;">Extracted Variables:\n${escapeHtml(varsText)}</div>`;
+  }
+
+  const rawBody = step.responseBody || '(empty response)';
+  if (step.isJson) {
+    try {
+      const formatted = JSON.stringify(JSON.parse(rawBody), null, 2);
+      runnerDetailBodyEl.innerHTML = prefixHtml + highlightJson(formatted);
+      return;
+    } catch {
+      // fall back to plain text
+    }
+  }
+  runnerDetailBodyEl.innerHTML = prefixHtml + escapeHtml(rawBody);
+}
+
+function moveRunnerStep(index: number, delta: -1 | 1): void {
+  const nextIndex = index + delta;
+  if (nextIndex < 0 || nextIndex >= runnerSteps.length) return;
+  const [moved] = runnerSteps.splice(index, 1);
+  runnerSteps.splice(nextIndex, 0, moved);
+  if (runnerSelectedIndex === index) runnerSelectedIndex = nextIndex;
+  else if (runnerSelectedIndex === nextIndex) runnerSelectedIndex = index;
+  renderRunnerList();
+}
+
+function renderRunnerList(): void {
+  runnerListEl.innerHTML = '';
+  if (runnerSteps.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'padding:24px; text-align:center; color:var(--text-muted); font-size:12px;';
+    empty.textContent = 'No saved requests in this folder.';
+    runnerListEl.appendChild(empty);
+    return;
+  }
+
+  runnerSteps.forEach((step, idx) => {
+    const row = document.createElement('div');
+    row.className = `runner-row${idx === runnerSelectedIndex ? ' selected' : ''}`;
+    row.addEventListener('click', () => {
+      runnerSelectedIndex = idx;
+      renderRunnerList();
+      renderRunnerDetail();
+    });
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = step.enabled;
+    checkbox.disabled = runnerIsRunning;
+    checkbox.addEventListener('click', (e) => e.stopPropagation());
+    checkbox.addEventListener('change', () => {
+      step.enabled = checkbox.checked;
+      renderRunnerSummary();
+    });
+
+    const idxSpan = document.createElement('span');
+    idxSpan.className = 'runner-idx';
+    idxSpan.textContent = String(idx + 1);
+
+    const methodSpan = document.createElement('span');
+    methodSpan.className = `method-tag method-${step.draft.method}`;
+    methodSpan.textContent = step.draft.method;
+
+    const info = document.createElement('div');
+    info.className = 'runner-info';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'runner-name';
+    nameEl.textContent = step.draft.name || step.draft.url || 'Untitled Request';
+    const urlEl = document.createElement('div');
+    urlEl.className = 'runner-url';
+    urlEl.textContent = step.draft.url || '(empty URL)';
+    info.append(nameEl, urlEl);
+
+    const orderBtns = document.createElement('div');
+    orderBtns.style.cssText = 'display:flex; gap:2px; flex-shrink:0;';
+    const upBtn = document.createElement('button');
+    upBtn.className = 'btn-ghost btn-xs';
+    upBtn.textContent = '↑';
+    upBtn.disabled = runnerIsRunning || idx === 0;
+    upBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      moveRunnerStep(idx, -1);
+    });
+    const downBtn = document.createElement('button');
+    downBtn.className = 'btn-ghost btn-xs';
+    downBtn.textContent = '↓';
+    downBtn.disabled = runnerIsRunning || idx === runnerSteps.length - 1;
+    downBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      moveRunnerStep(idx, 1);
+    });
+    orderBtns.append(upBtn, downBtn);
+
+    const statusEl = document.createElement('span');
+    statusEl.className = `runner-status ${step.status}`;
+    if (step.status === 'pending') {
+      statusEl.textContent = step.enabled ? 'Pending' : 'Skipped';
+    } else if (step.status === 'running') {
+      statusEl.textContent = 'Running...';
+    } else if (step.status === 'pass') {
+      statusEl.textContent = `✅ ${step.statusCode} · ${step.durationMs}ms`;
+    } else {
+      statusEl.textContent = step.statusCode ? `❌ ${step.statusCode} · ${step.durationMs}ms` : '❌ Error';
+    }
+
+    row.append(checkbox, idxSpan, methodSpan, info, orderBtns, statusEl);
+    runnerListEl.appendChild(row);
+  });
+}
+
+function openFolderRunner(folderName: string): void {
+  const proj = getActiveProject();
+  const activeEnv = proj.environments.find((e) => e.id === proj.activeEnvId);
+
+  runnerFolder = folderName;
+  runnerIsRunning = false;
+  runnerAbort = false;
+  runnerSteps = getOrderedFolderItems(proj, folderName).map((draft) => ({
+    draft,
+    enabled: true,
+    status: 'pending',
+  }));
+  runnerSelectedIndex = runnerSteps.length > 0 ? 0 : -1;
+
+  runnerFolderNameEl.textContent = `Runner: ${folderName}`;
+  runnerEnvNameEl.textContent = activeEnv ? activeEnv.name : 'No Environment';
+  runnerRunBtnEl.textContent = '▶ Run All';
+  runnerRunBtnEl.disabled = runnerSteps.length === 0;
+  runnerSaveOrderBtnEl.disabled = false;
+
+  renderRunnerList();
+  renderRunnerSummary();
+  renderRunnerDetail();
+  runnerModalEl.style.display = 'flex';
+}
+
+function closeRunnerModal(): void {
+  if (runnerIsRunning) {
+    runnerAbort = true;
+  }
+  runnerModalEl.style.display = 'none';
+}
+
+async function runFolderSequence(): Promise<void> {
+  if (runnerIsRunning) {
+    runnerAbort = true;
+    runnerRunBtnEl.textContent = 'Stopping...';
+    return;
+  }
+
+  runnerIsRunning = true;
+  runnerAbort = false;
+  runnerRunBtnEl.textContent = '⏹ Stop';
+  runnerSaveOrderBtnEl.disabled = true;
+
+  runnerSteps.forEach((s) => {
+    s.status = 'pending';
+    s.statusCode = undefined;
+    s.durationMs = undefined;
+    s.sizeBytes = undefined;
+    s.responseBody = undefined;
+    s.errorMsg = undefined;
+    s.extracted = undefined;
+  });
+  renderRunnerList();
+  renderRunnerSummary();
+  renderRunnerDetail();
+
+  const delayMs = Math.max(0, Number(runnerDelayInputEl.value) || 0);
+  const stopOnError = runnerStopOnErrorEl.checked;
+  const startedAt = performance.now();
+
+  for (let i = 0; i < runnerSteps.length; i++) {
+    if (runnerAbort) break;
+    const step = runnerSteps[i];
+    if (!step.enabled) continue;
+
+    step.status = 'running';
+    runnerSelectedIndex = i;
+    renderRunnerList();
+    renderRunnerDetail();
+
+    try {
+      const payload = buildResolvedPayload(step.draft);
+      const res = await invoke<HttpResponsePayload>('send_http_request', { payload });
+      step.statusCode = res.status;
+      step.durationMs = res.duration_ms;
+      step.sizeBytes = res.size_bytes;
+      step.responseBody = res.body;
+      step.isJson = res.is_json;
+      step.extracted = applyResponseExtractions(step.draft, res);
+      step.status = res.status >= 200 && res.status < 400 ? 'pass' : 'fail';
+    } catch (err) {
+      step.status = 'fail';
+      step.errorMsg = String(err);
+    }
+
+    renderRunnerList();
+    renderRunnerSummary(Math.round(performance.now() - startedAt));
+    if (runnerSelectedIndex === i) renderRunnerDetail();
+
+    if (step.status === 'fail' && stopOnError) break;
+
+    if (delayMs > 0 && i < runnerSteps.length - 1 && !runnerAbort) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  runnerIsRunning = false;
+  runnerAbort = false;
+  runnerRunBtnEl.textContent = '▶ Run All';
+  runnerSaveOrderBtnEl.disabled = false;
+  renderRunnerList();
+  renderRunnerSummary(Math.round(performance.now() - startedAt));
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+}
+
+$<HTMLButtonElement>('runner-close').addEventListener('click', closeRunnerModal);
+$<HTMLButtonElement>('runner-done').addEventListener('click', closeRunnerModal);
+runnerRunBtnEl.addEventListener('click', () => {
+  void runFolderSequence();
+});
+runnerSaveOrderBtnEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  if (!proj.folderRunOrder) proj.folderRunOrder = {};
+  proj.folderRunOrder[runnerFolder] = runnerSteps.map((s) => s.draft.id);
+  await persistWorkspace();
+  runnerSaveOrderBtnEl.textContent = 'Saved ✓';
+  setTimeout(() => {
+    runnerSaveOrderBtnEl.textContent = 'Save Order';
+  }, 1500);
+});
+runnerOpenTabBtnEl.addEventListener('click', () => {
+  const step = runnerSteps[runnerSelectedIndex];
+  if (!step) return;
+  closeRunnerModal();
+  openDraftInTab(step.draft);
 });
 
 // Init
