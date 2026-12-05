@@ -8,6 +8,7 @@ import {
   type SnippetFormat,
 } from './curl';
 import { parseOpenApiSpec } from './openapi';
+import { parsePostmanJson } from './postman';
 import type {
   AuthConfig,
   BodyConfig,
@@ -120,6 +121,7 @@ const btnNewEl = $<HTMLButtonElement>('btn-new-request');
 const sidebarListEl = $<HTMLDivElement>('sidebar-list');
 const sidebarSearchEl = $<HTMLInputElement>('sidebar-search');
 const btnAddFolderEl = $<HTMLButtonElement>('btn-add-folder');
+const btnBulkReplaceEl = $<HTMLButtonElement>('btn-bulk-replace');
 const btnAddFlowEl = $<HTMLButtonElement>('btn-add-flow');
 const btnClearSidebarEl = $<HTMLButtonElement>('btn-clear-sidebar');
 const savedCountEl = $<HTMLSpanElement>('saved-count');
@@ -243,6 +245,13 @@ const swaggerJsonInputEl = $<HTMLTextAreaElement>('swagger-json-input');
 const swaggerNewProjectCbEl = $<HTMLInputElement>('swagger-new-project-cb');
 const swaggerErrorEl = $<HTMLDivElement>('swagger-error');
 const btnFetchSwaggerEl = $<HTMLButtonElement>('btn-fetch-swagger');
+
+const btnImportPostmanEl = $<HTMLButtonElement>('btn-import-postman');
+const postmanModalEl = $<HTMLDivElement>('postman-modal');
+const postmanFileInputEl = $<HTMLInputElement>('postman-file-input');
+const postmanJsonInputEl = $<HTMLTextAreaElement>('postman-json-input');
+const postmanNewProjectCbEl = $<HTMLInputElement>('postman-new-project-cb');
+const postmanErrorEl = $<HTMLDivElement>('postman-error');
 
 const cmdModalEl = $<HTMLDivElement>('cmd-modal');
 const cmdInputEl = $<HTMLInputElement>('cmd-input');
@@ -707,6 +716,56 @@ function openPromptModal(title: string, initialValue: string, placeholder = ''):
     promptModalCancelEl.addEventListener('click', onCancel);
     promptModalCloseEl.addEventListener('click', onCancel);
     promptModalInputEl.addEventListener('keydown', onKey);
+  });
+}
+
+function openConfirmModal(title: string, message: string, okLabel = 'Delete'): Promise<boolean> {
+  const modalEl = $<HTMLDivElement>('confirm-modal');
+  const titleEl = $<HTMLElement>('confirm-modal-title');
+  const msgEl = $<HTMLElement>('confirm-modal-message');
+  const okBtn = $<HTMLButtonElement>('confirm-modal-ok');
+  const cancelBtn = $<HTMLButtonElement>('confirm-modal-cancel');
+  const closeBtn = $<HTMLButtonElement>('confirm-modal-close');
+
+  return new Promise((resolve) => {
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+    okBtn.textContent = okLabel;
+    modalEl.style.display = 'flex';
+    okBtn.focus();
+
+    const cleanup = (result: boolean) => {
+      modalEl.style.display = 'none';
+      okBtn.removeEventListener('click', onOk);
+      cancelBtn.removeEventListener('click', onCancel);
+      closeBtn.removeEventListener('click', onCancel);
+      modalEl.removeEventListener('click', onBackdrop);
+      window.removeEventListener('keydown', onKey, true);
+      resolve(result);
+    };
+
+    const onOk = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    const onBackdrop = (e: MouseEvent) => {
+      if (e.target === modalEl) onCancel();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCancel();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        onOk();
+      }
+    };
+
+    okBtn.addEventListener('click', onOk);
+    cancelBtn.addEventListener('click', onCancel);
+    closeBtn.addEventListener('click', onCancel);
+    modalEl.addEventListener('click', onBackdrop);
+    window.addEventListener('keydown', onKey, true);
   });
 }
 
@@ -1953,6 +2012,7 @@ function renderSidebar(): void {
   flowsCountEl.textContent = String(flows.length);
   historyCountEl.textContent = String(proj.history.length);
   btnAddFolderEl.style.display = sidebarTab === 'saved' ? 'inline-block' : 'none';
+  btnBulkReplaceEl.style.display = sidebarTab === 'saved' ? 'inline-block' : 'none';
   btnAddFlowEl.style.display = sidebarTab === 'flows' ? 'inline-block' : 'none';
   btnClearSidebarEl.style.display =
     sidebarTab === 'history' && proj.history.length > 0 ? 'inline-block' : 'none';
@@ -3016,6 +3076,12 @@ btnRenameProjectEl.addEventListener('click', async () => {
 btnDeleteProjectEl.addEventListener('click', async () => {
   if (workspace.projects.length <= 1) return;
   const proj = getActiveProject();
+  const ok = await openConfirmModal(
+    'Delete Project',
+    `Delete project "${proj.name}" and all its ${proj.saved.length} saved requests? This cannot be undone.`,
+    'Delete Project'
+  );
+  if (!ok) return;
   delete tabsByProject[proj.id];
   workspace.projects = workspace.projects.filter((p) => p.id !== proj.id);
   workspace.activeProjectId = workspace.projects[0].id;
@@ -4011,6 +4077,12 @@ function closeSwaggerModal(): void {
 btnImportSwaggerEl.addEventListener('click', openSwaggerModal);
 $<HTMLButtonElement>('swagger-modal-close').addEventListener('click', closeSwaggerModal);
 $<HTMLButtonElement>('swagger-modal-cancel').addEventListener('click', closeSwaggerModal);
+swaggerModalEl.addEventListener('click', (e) => {
+  if (e.target === swaggerModalEl) closeSwaggerModal();
+});
+curlModalEl.addEventListener('click', (e) => {
+  if (e.target === curlModalEl) closeCurlModal();
+});
 
 $<HTMLButtonElement>('btn-pick-swagger-file').addEventListener('click', () => {
   swaggerFileInputEl.click();
@@ -4122,6 +4194,139 @@ $<HTMLButtonElement>('swagger-modal-import').addEventListener('click', async () 
   } catch (err) {
     swaggerErrorEl.style.display = 'block';
     swaggerErrorEl.textContent = String(err);
+  }
+});
+
+function openPostmanModal(): void {
+  postmanJsonInputEl.value = '';
+  postmanErrorEl.style.display = 'none';
+  postmanModalEl.style.display = 'flex';
+  postmanJsonInputEl.focus();
+}
+
+function closePostmanModal(): void {
+  postmanModalEl.style.display = 'none';
+}
+
+btnImportPostmanEl.addEventListener('click', openPostmanModal);
+$<HTMLButtonElement>('postman-modal-close').addEventListener('click', closePostmanModal);
+$<HTMLButtonElement>('postman-modal-cancel').addEventListener('click', closePostmanModal);
+postmanModalEl.addEventListener('click', (e) => {
+  if (e.target === postmanModalEl) closePostmanModal();
+});
+
+$<HTMLButtonElement>('btn-pick-postman-file').addEventListener('click', () => {
+  postmanFileInputEl.value = '';
+  postmanFileInputEl.click();
+});
+
+postmanFileInputEl.addEventListener('change', async () => {
+  const file = postmanFileInputEl.files?.[0];
+  if (!file) return;
+  postmanJsonInputEl.value = await file.text();
+  postmanErrorEl.style.display = 'none';
+});
+
+$<HTMLButtonElement>('postman-modal-import').addEventListener('click', async () => {
+  postmanErrorEl.style.display = 'none';
+  try {
+    const parsed = parsePostmanJson(postmanJsonInputEl.value, uid);
+
+    if (parsed.kind === 'environment') {
+      const proj = getActiveProject();
+      const existingEnv = proj.environments.find(
+        (e) => e.name.toLowerCase() === parsed.envName.toLowerCase()
+      );
+      if (existingEnv) {
+        parsed.variables.forEach((v) => {
+          const hit = existingEnv.variables.find((ev) => ev.key.trim() === v.key.trim());
+          if (hit) {
+            hit.value = v.value;
+            hit.enabled = v.enabled;
+            if (v.isSecret) hit.isSecret = true;
+          } else {
+            existingEnv.variables.push(v);
+          }
+        });
+        proj.activeEnvId = existingEnv.id;
+      } else {
+        const newEnv: EnvironmentConfig = {
+          id: uid(),
+          name: parsed.envName,
+          variables: parsed.variables,
+        };
+        proj.environments.push(newEnv);
+        proj.activeEnvId = newEnv.id;
+      }
+      renderProjectAndEnvSelectors();
+      refreshAllHighlights();
+      await persistWorkspace();
+      closePostmanModal();
+      return;
+    }
+
+    if (parsed.requests.length === 0 && parsed.folders.length === 0) {
+      throw new Error('No requests found in this Postman Collection.');
+    }
+
+    if (postmanNewProjectCbEl.checked) {
+      syncCurrentDraftToTab();
+      const envId = uid();
+      const newProj: Project = {
+        id: uid(),
+        name: parsed.projectName,
+        environments: [
+          {
+            id: envId,
+            name: 'Default',
+            variables: parsed.variables,
+          },
+        ],
+        activeEnvId: envId,
+        folders: parsed.folders,
+        collapsedFolders: [],
+        saved: parsed.requests,
+        history: [],
+      };
+      workspace.projects.push(newProj);
+      workspace.activeProjectId = newProj.id;
+      const tab = getActiveTab();
+      lastResponse = tab.response;
+      loadDraftIntoUi(tab.draft);
+      renderProjectAndEnvSelectors();
+      renderRequestTabs();
+      renderResponse();
+    } else {
+      const proj = getActiveProject();
+      if (!proj.folders) proj.folders = [];
+      parsed.folders.forEach((f) => {
+        if (!proj.folders!.includes(f)) proj.folders!.push(f);
+      });
+      proj.saved = [...parsed.requests, ...proj.saved];
+      if (parsed.variables.length > 0) {
+        if (proj.environments.length === 0) {
+          const envId = uid();
+          proj.environments.push({ id: envId, name: 'Default', variables: [] });
+          proj.activeEnvId = envId;
+        }
+        const env =
+          proj.environments.find((e) => e.id === proj.activeEnvId) || proj.environments[0];
+        parsed.variables.forEach((v) => {
+          if (!env.variables.some((ev) => ev.key.trim() === v.key.trim())) {
+            env.variables.push(v);
+          }
+        });
+      }
+      renderSidebar();
+      renderProjectAndEnvSelectors();
+      refreshAllHighlights();
+    }
+
+    await persistWorkspace();
+    closePostmanModal();
+  } catch (err) {
+    postmanErrorEl.style.display = 'block';
+    postmanErrorEl.textContent = String(err);
   }
 });
 
@@ -4370,10 +4575,16 @@ window.addEventListener('keydown', (e) => {
     curlModalEl.style.display !== 'none' ||
     codeModalEl.style.display !== 'none' ||
     swaggerModalEl.style.display !== 'none' ||
+    postmanModalEl.style.display !== 'none' ||
     cmdModalEl.style.display !== 'none' ||
     exportProjModalEl.style.display !== 'none' ||
-    runnerModalEl.style.display !== 'none'
+    runnerModalEl.style.display !== 'none' ||
+    replaceModalEl.style.display !== 'none'
   ) {
+    if (e.key === 'Escape' && acState) {
+      hideAutocomplete();
+      return;
+    }
     if (e.key === 'Escape' && envModalEl.style.display !== 'none') {
       closeEnvModal();
     } else if (e.key === 'Escape' && qeModalEl.style.display !== 'none') {
@@ -4384,12 +4595,16 @@ window.addEventListener('keydown', (e) => {
       closeCodeModal();
     } else if (e.key === 'Escape' && swaggerModalEl.style.display !== 'none') {
       closeSwaggerModal();
+    } else if (e.key === 'Escape' && postmanModalEl.style.display !== 'none') {
+      closePostmanModal();
     } else if (e.key === 'Escape' && cmdModalEl.style.display !== 'none') {
       closeCommandPalette();
     } else if (e.key === 'Escape' && exportProjModalEl.style.display !== 'none') {
       closeExportProjectModal();
     } else if (e.key === 'Escape' && runnerModalEl.style.display !== 'none') {
       closeRunnerModal();
+    } else if (e.key === 'Escape' && replaceModalEl.style.display !== 'none') {
+      closeReplaceModal();
     }
     return;
   }
@@ -5250,12 +5465,414 @@ runnerOpenTabBtnEl.addEventListener('click', () => {
   openDraftInTab(step.draft);
 });
 
+// Bulk Find & Replace Modal
+const replaceModalEl = $<HTMLDivElement>('replace-modal');
+const replaceScopeSelectEl = $<HTMLSelectElement>('replace-scope-select');
+const replaceFindInputEl = $<HTMLInputElement>('replace-find-input');
+const replaceWithInputEl = $<HTMLInputElement>('replace-with-input');
+const replaceFieldUrlEl = $<HTMLInputElement>('replace-field-url');
+const replaceFieldHeadersEl = $<HTMLInputElement>('replace-field-headers');
+const replaceFieldParamsEl = $<HTMLInputElement>('replace-field-params');
+const replaceFieldAuthEl = $<HTMLInputElement>('replace-field-auth');
+const replaceFieldBodyEl = $<HTMLInputElement>('replace-field-body');
+const replaceMatchCaseEl = $<HTMLInputElement>('replace-match-case');
+const replaceRegexEl = $<HTMLInputElement>('replace-regex');
+const replaceErrorEl = $<HTMLDivElement>('replace-error');
+const replaceSummaryEl = $<HTMLDivElement>('replace-summary');
+const replacePreviewListEl = $<HTMLDivElement>('replace-preview-list');
+const replaceApplyBtnEl = $<HTMLButtonElement>('replace-apply-btn');
+
+interface ReplaceChangeSnippet {
+  field: string;
+  before: string;
+  after: string;
+}
+
+interface ReplaceCandidate {
+  draft: RequestDraft;
+  selected: boolean;
+  changes: ReplaceChangeSnippet[];
+  apply: () => void;
+}
+
+let replaceCandidates: ReplaceCandidate[] = [];
+
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildReplaceRegex(): RegExp | null {
+  const findVal = replaceFindInputEl.value;
+  if (!findVal) return null;
+  const flags = replaceMatchCaseEl.checked ? 'g' : 'gi';
+  const pattern = replaceRegexEl.checked ? findVal : escapeRegexLiteral(findVal);
+  return new RegExp(pattern, flags);
+}
+
+function replaceTextWithRegex(
+  input: string,
+  regex: RegExp,
+  replacement: string,
+  useRegex: boolean
+): { next: string; changed: boolean } {
+  if (!input) return { next: input, changed: false };
+  regex.lastIndex = 0;
+  if (!regex.test(input)) return { next: input, changed: false };
+  regex.lastIndex = 0;
+  const next = useRegex
+    ? input.replace(regex, replacement)
+    : input.replace(regex, () => replacement);
+  return { next, changed: next !== input };
+}
+
+function inspectDraftForReplace(
+  draft: RequestDraft,
+  regex: RegExp,
+  replacement: string,
+  useRegex: boolean
+): ReplaceCandidate | null {
+  const changes: ReplaceChangeSnippet[] = [];
+  const mutators: Array<() => void> = [];
+
+  if (replaceFieldUrlEl.checked) {
+    const res = replaceTextWithRegex(draft.url, regex, replacement, useRegex);
+    if (res.changed) {
+      changes.push({ field: 'URL', before: draft.url, after: res.next });
+      mutators.push(() => {
+        draft.url = res.next;
+      });
+    }
+  }
+
+  if (replaceFieldHeadersEl.checked) {
+    draft.headers.forEach((h) => {
+      const kRes = replaceTextWithRegex(h.key, regex, replacement, useRegex);
+      const vRes = replaceTextWithRegex(h.value, regex, replacement, useRegex);
+      if (kRes.changed || vRes.changed) {
+        changes.push({
+          field: 'Header',
+          before: `${h.key}: ${h.value}`,
+          after: `${kRes.next}: ${vRes.next}`,
+        });
+        mutators.push(() => {
+          h.key = kRes.next;
+          h.value = vRes.next;
+        });
+      }
+    });
+  }
+
+  if (replaceFieldParamsEl.checked) {
+    draft.params.forEach((p) => {
+      const kRes = replaceTextWithRegex(p.key, regex, replacement, useRegex);
+      const vRes = replaceTextWithRegex(p.value, regex, replacement, useRegex);
+      if (kRes.changed || vRes.changed) {
+        changes.push({
+          field: 'Param',
+          before: `${p.key}=${p.value}`,
+          after: `${kRes.next}=${vRes.next}`,
+        });
+        mutators.push(() => {
+          p.key = kRes.next;
+          p.value = vRes.next;
+        });
+      }
+    });
+  }
+
+  if (replaceFieldAuthEl.checked) {
+    if (draft.auth.type === 'bearer') {
+      const tRes = replaceTextWithRegex(draft.auth.token, regex, replacement, useRegex);
+      if (tRes.changed) {
+        changes.push({ field: 'Auth (Bearer)', before: draft.auth.token, after: tRes.next });
+        const authRef = draft.auth;
+        mutators.push(() => {
+          authRef.token = tRes.next;
+        });
+      }
+    } else if (draft.auth.type === 'basic') {
+      const uRes = replaceTextWithRegex(draft.auth.username, regex, replacement, useRegex);
+      const pRes = replaceTextWithRegex(draft.auth.password, regex, replacement, useRegex);
+      if (uRes.changed || pRes.changed) {
+        changes.push({
+          field: 'Auth (Basic)',
+          before: `${draft.auth.username}:${draft.auth.password}`,
+          after: `${uRes.next}:${pRes.next}`,
+        });
+        const authRef = draft.auth;
+        mutators.push(() => {
+          authRef.username = uRes.next;
+          authRef.password = pRes.next;
+        });
+      }
+    }
+  }
+
+  if (replaceFieldBodyEl.checked) {
+    if (draft.body.type === 'json' || draft.body.type === 'raw') {
+      const bRes = replaceTextWithRegex(draft.body.content, regex, replacement, useRegex);
+      if (bRes.changed) {
+        changes.push({
+          field: `Body (${draft.body.type})`,
+          before: draft.body.content.slice(0, 160),
+          after: bRes.next.slice(0, 160),
+        });
+        const bodyRef = draft.body;
+        mutators.push(() => {
+          bodyRef.content = bRes.next;
+        });
+      }
+    } else if (draft.body.type === 'urlencoded') {
+      draft.body.fields.forEach((f) => {
+        const kRes = replaceTextWithRegex(f.key, regex, replacement, useRegex);
+        const vRes = replaceTextWithRegex(f.value, regex, replacement, useRegex);
+        if (kRes.changed || vRes.changed) {
+          changes.push({
+            field: 'Body (Form)',
+            before: `${f.key}=${f.value}`,
+            after: `${kRes.next}=${vRes.next}`,
+          });
+          mutators.push(() => {
+            f.key = kRes.next;
+            f.value = vRes.next;
+          });
+        }
+      });
+    } else if (draft.body.type === 'multipart') {
+      draft.body.fields.forEach((f) => {
+        const kRes = replaceTextWithRegex(f.key, regex, replacement, useRegex);
+        const vRes = replaceTextWithRegex(f.value, regex, replacement, useRegex);
+        if (kRes.changed || vRes.changed) {
+          changes.push({
+            field: 'Body (Multipart)',
+            before: `${f.key}=${f.value}`,
+            after: `${kRes.next}=${vRes.next}`,
+          });
+          mutators.push(() => {
+            f.key = kRes.next;
+            f.value = vRes.next;
+          });
+        }
+      });
+    }
+  }
+
+  if (changes.length === 0) return null;
+  return {
+    draft,
+    selected: true,
+    changes,
+    apply: () => {
+      mutators.forEach((fn) => fn());
+      draft.updatedAt = Date.now();
+    },
+  };
+}
+
+function updateReplacePreview(): void {
+  replaceErrorEl.style.display = 'none';
+  replacePreviewListEl.innerHTML = '';
+  replaceCandidates = [];
+
+  let regex: RegExp | null = null;
+  try {
+    regex = buildReplaceRegex();
+  } catch (err) {
+    replaceErrorEl.style.display = 'block';
+    replaceErrorEl.textContent = `Invalid Regex: ${String(err)}`;
+    replaceSummaryEl.textContent = 'Fix regex to preview matches.';
+    replaceApplyBtnEl.disabled = true;
+    return;
+  }
+
+  if (!regex) {
+    replaceSummaryEl.textContent = 'Enter text to preview matching requests.';
+    replaceApplyBtnEl.disabled = true;
+    return;
+  }
+
+  const proj = getActiveProject();
+  const scope = replaceScopeSelectEl.value;
+  const scopedItems =
+    scope === '__all__'
+      ? proj.saved
+      : scope === '__root__'
+      ? proj.saved.filter((item) => !item.folder)
+      : proj.saved.filter((item) => item.folder === scope);
+
+  const replacement = replaceWithInputEl.value;
+  const useRegex = replaceRegexEl.checked;
+  scopedItems.forEach((draft) => {
+    const candidate = inspectDraftForReplace(draft, regex!, replacement, useRegex);
+    if (candidate) replaceCandidates.push(candidate);
+  });
+
+  if (replaceCandidates.length === 0) {
+    replaceSummaryEl.textContent = `0 matches across ${scopedItems.length} saved requests.`;
+    replaceApplyBtnEl.disabled = true;
+    return;
+  }
+
+  const renderSummaryCount = () => {
+    const selectedCount = replaceCandidates.filter((c) => c.selected).length;
+    const totalChanges = replaceCandidates
+      .filter((c) => c.selected)
+      .reduce((acc, c) => acc + c.changes.length, 0);
+    replaceSummaryEl.textContent = `${selectedCount}/${replaceCandidates.length} requests selected (${totalChanges} field changes)`;
+    replaceApplyBtnEl.disabled = selectedCount === 0;
+  };
+
+  replaceCandidates.forEach((candidate) => {
+    const row = document.createElement('div');
+    row.className = 'replace-preview-row';
+
+    const head = document.createElement('label');
+    head.className = 'replace-preview-head';
+    head.style.cursor = 'pointer';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = candidate.selected;
+    cb.addEventListener('change', () => {
+      candidate.selected = cb.checked;
+      renderSummaryCount();
+    });
+
+    const m = document.createElement('span');
+    m.className = `method-tag method-${candidate.draft.method}`;
+    m.textContent = candidate.draft.method;
+
+    const title = document.createElement('span');
+    title.style.fontWeight = '600';
+    const folderPrefix = candidate.draft.folder ? `[${candidate.draft.folder}] ` : '';
+    title.textContent = `${folderPrefix}${candidate.draft.name || candidate.draft.url || 'Untitled'}`;
+
+    head.append(cb, m, title);
+    row.appendChild(head);
+
+    candidate.changes.forEach((ch) => {
+      const oldEl = document.createElement('div');
+      oldEl.className = 'replace-diff-line old';
+      oldEl.textContent = `- [${ch.field}] ${ch.before}`;
+      const newEl = document.createElement('div');
+      newEl.className = 'replace-diff-line new';
+      newEl.textContent = `+ [${ch.field}] ${ch.after}`;
+      row.append(oldEl, newEl);
+    });
+
+    replacePreviewListEl.appendChild(row);
+  });
+
+  renderSummaryCount();
+}
+
+function openReplaceModal(initialFolder?: string): void {
+  const proj = getActiveProject();
+  const folderSet = new Set<string>(proj.folders || []);
+  proj.saved.forEach((item) => {
+    if (item.folder) folderSet.add(item.folder);
+  });
+  const sortedFolders = Array.from(folderSet).sort((a, b) => a.localeCompare(b));
+
+  replaceScopeSelectEl.innerHTML = '';
+  const allOpt = document.createElement('option');
+  allOpt.value = '__all__';
+  allOpt.textContent = `All Saved (${proj.saved.length})`;
+  replaceScopeSelectEl.appendChild(allOpt);
+
+  const rootCount = proj.saved.filter((item) => !item.folder).length;
+  if (rootCount > 0) {
+    const rootOpt = document.createElement('option');
+    rootOpt.value = '__root__';
+    rootOpt.textContent = `Root (no folder) (${rootCount})`;
+    replaceScopeSelectEl.appendChild(rootOpt);
+  }
+
+  sortedFolders.forEach((f) => {
+    const count = proj.saved.filter((item) => item.folder === f).length;
+    const opt = document.createElement('option');
+    opt.value = f;
+    opt.textContent = `${f} (${count})`;
+    replaceScopeSelectEl.appendChild(opt);
+  });
+
+  if (initialFolder && sortedFolders.includes(initialFolder)) {
+    replaceScopeSelectEl.value = initialFolder;
+  } else {
+    replaceScopeSelectEl.value = '__all__';
+  }
+
+  replaceModalEl.style.display = 'flex';
+  updateReplacePreview();
+  replaceFindInputEl.focus();
+}
+
+function closeReplaceModal(): void {
+  replaceModalEl.style.display = 'none';
+}
+
+btnBulkReplaceEl.addEventListener('click', () => openReplaceModal());
+$<HTMLButtonElement>('replace-modal-close').addEventListener('click', closeReplaceModal);
+$<HTMLButtonElement>('replace-modal-cancel').addEventListener('click', closeReplaceModal);
+replaceModalEl.addEventListener('click', (e) => {
+  if (e.target === replaceModalEl) closeReplaceModal();
+});
+
+[
+  replaceScopeSelectEl,
+  replaceFieldUrlEl,
+  replaceFieldHeadersEl,
+  replaceFieldParamsEl,
+  replaceFieldAuthEl,
+  replaceFieldBodyEl,
+  replaceMatchCaseEl,
+  replaceRegexEl,
+].forEach((el) => el.addEventListener('change', updateReplacePreview));
+
+[replaceFindInputEl, replaceWithInputEl].forEach((el) =>
+  el.addEventListener('input', updateReplacePreview)
+);
+
+replaceApplyBtnEl.addEventListener('click', async () => {
+  const selected = replaceCandidates.filter((c) => c.selected);
+  if (selected.length === 0) return;
+
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  const replacedById = new Map<string, RequestDraft>();
+
+  selected.forEach((candidate) => {
+    candidate.apply();
+    replacedById.set(candidate.draft.id, candidate.draft);
+  });
+
+  store.tabs.forEach((tab) => {
+    const updated = replacedById.get(tab.draft.id);
+    if (updated) {
+      tab.draft = structuredClone(updated);
+    }
+  });
+
+  const activeTab = getActiveTab();
+  if (replacedById.has(activeTab.draft.id)) {
+    loadDraftIntoUi(activeTab.draft);
+  }
+
+  renderSidebar();
+  renderRequestTabs();
+  refreshAllHighlights();
+  await persistWorkspace();
+  closeReplaceModal();
+});
+
 // Init
 applySplitLayout(localStorage.getItem('litepost_layout') === 'horizontal');
 attachEnvVarInteraction(reqUrlEl);
 attachEnvVarInteraction(bodyEditorEl);
 attachEnvVarInteraction(authBearerTokenEl);
 attachEnvVarInteraction(authBasicUserEl);
+attachEnvVarInteraction(replaceFindInputEl);
+attachEnvVarInteraction(replaceWithInputEl);
 loadDraftIntoUi(getActiveTab().draft);
 renderProjectAndEnvSelectors();
 renderRequestTabs();

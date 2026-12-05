@@ -1,6 +1,6 @@
 [package]
 name = "litepost"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight desktop API request tool"
 authors = ["tanml"]
 edition = "2024"

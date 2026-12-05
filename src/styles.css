@@ -827,6 +827,7 @@ kbd {
   padding: 10px 16px;
   border-top: 1px solid var(--border);
   background: var(--bg);
+  flex-shrink: 0;
 }
 
 .env-hint {
@@ -2327,4 +2328,77 @@ mark.search-mark.current {
 
 .sb-flow-row:hover .sb-flow-actions {
   opacity: 1;
+}
+
+/* Bulk Find & Replace */
+#replace-modal .modal-card {
+  height: 560px;
+  max-height: 86vh;
+}
+
+#replace-modal .modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.replace-grid {
+  display: grid;
+  grid-template-columns: 180px 1fr 1fr;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.replace-fields {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.replace-preview-list {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.replace-preview-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.replace-preview-row:last-child {
+  border-bottom: none;
+}
+
+.replace-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.replace-diff-line {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.replace-diff-line.old {
+  color: var(--red);
+  background: rgba(231, 76, 60, 0.1);
+}
+
+.replace-diff-line.new {
+  color: var(--green);
+  background: rgba(46, 204, 113, 0.1);
 }

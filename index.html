@@ -17,6 +17,7 @@
           </div>
           <div class="sidebar-header-actions">
             <button id="btn-import-swagger" class="btn-ghost btn-sm" data-tip="Import Swagger / OpenAPI JSON">Swagger</button>
+            <button id="btn-import-postman" class="btn-ghost btn-sm" data-tip="Import Postman Collection / Env JSON">Postman</button>
             <button id="btn-import-curl" class="btn-ghost btn-sm" data-tip="Import cURL command (CMD / Bash)">cURL</button>
             <button id="btn-new-request" class="btn-ghost btn-sm" data-tip="New Request Tab (Ctrl+N)">+ New</button>
           </div>
@@ -40,6 +41,7 @@
 
         <div class="sidebar-toolbar">
           <input id="sidebar-search" type="text" class="input-search" placeholder="Filter requests..." />
+          <button id="btn-bulk-replace" class="btn-ghost btn-xs" data-tip="Find & Replace across saved requests">⇄</button>
           <button id="btn-add-folder" class="btn-ghost btn-xs" title="New Folder">+ Folder</button>
           <button id="btn-add-flow" class="btn-ghost btn-xs" title="New Run Flow" style="display: none;">+ Flow</button>
           <button id="btn-clear-sidebar" class="btn-ghost btn-xs" title="Clear History" style="display: none;">Clear</button>
@@ -302,6 +304,23 @@
       </div>
     </div>
 
+    <!-- Reusable Confirm Modal -->
+    <div id="confirm-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h3 id="confirm-modal-title">Confirm</h3>
+          <button id="confirm-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <p id="confirm-modal-message" style="margin:0; font-size:13px; color:var(--text-secondary); line-height:1.45;"></p>
+        </div>
+        <div class="modal-footer">
+          <button id="confirm-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="confirm-modal-ok" class="btn-danger btn-sm">Delete</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Environment Manager Modal -->
     <div id="env-modal" class="modal-backdrop" style="display:none">
       <div class="modal-card modal-lg">
@@ -466,6 +485,41 @@
       </div>
     </div>
 
+    <!-- Import Postman Collection / Environment Modal -->
+    <div id="postman-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-lg">
+        <div class="modal-header">
+          <h3>Import Postman Collection / Environment</h3>
+          <button id="postman-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span style="font-size:12px; color:var(--text-muted);">
+              Supports Postman Collection v2.0 / v2.1 JSON and Postman Environment JSON.
+            </span>
+            <input id="postman-file-input" type="file" accept=".json" style="display:none" />
+            <button id="btn-pick-postman-file" class="btn-secondary btn-sm">Choose JSON File</button>
+          </div>
+          <textarea
+            id="postman-json-input"
+            class="code-input"
+            rows="11"
+            placeholder="Paste .postman_collection.json or .postman_environment.json content here..."
+            spellcheck="false"
+          ></textarea>
+          <label class="qe-check">
+            <input id="postman-new-project-cb" type="checkbox" checked />
+            <span>Create as a new Project (for Collections; Environments always import into current Project)</span>
+          </label>
+          <div id="postman-error" class="res-error" style="display:none"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="postman-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="postman-modal-import" class="btn-primary btn-sm">Import Postman</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Command Palette (Ctrl+K) -->
     <div id="cmd-modal" class="modal-backdrop" style="display:none">
       <div class="modal-card cmd-card">
@@ -575,6 +629,52 @@
         </div>
         <div class="modal-footer">
           <button id="runner-done" class="btn-secondary btn-sm">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bulk Find & Replace Modal -->
+    <div id="replace-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-lg">
+        <div class="modal-header">
+          <h3>Bulk Find &amp; Replace</h3>
+          <button id="replace-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body" style="gap: 10px;">
+          <div class="replace-grid">
+            <label style="display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--text-muted);">
+              Scope
+              <select id="replace-scope-select" class="select-sm"></select>
+            </label>
+            <label style="display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--text-muted);">
+              Find
+              <input id="replace-find-input" type="text" class="input-full" placeholder="e.g. https://old-api.dev or /v1/" spellcheck="false" />
+            </label>
+            <label style="display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--text-muted);">
+              Replace with
+              <input id="replace-with-input" type="text" class="input-full" placeholder="e.g. {{base_url}} or /v2/" spellcheck="false" />
+            </label>
+          </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+            <div class="replace-fields">
+              <label class="qe-check"><input id="replace-field-url" type="checkbox" checked /><span>URL</span></label>
+              <label class="qe-check"><input id="replace-field-headers" type="checkbox" checked /><span>Headers</span></label>
+              <label class="qe-check"><input id="replace-field-params" type="checkbox" checked /><span>Params</span></label>
+              <label class="qe-check"><input id="replace-field-auth" type="checkbox" /><span>Auth</span></label>
+              <label class="qe-check"><input id="replace-field-body" type="checkbox" /><span>Body</span></label>
+            </div>
+            <div class="replace-fields">
+              <label class="qe-check"><input id="replace-match-case" type="checkbox" /><span>Match case</span></label>
+              <label class="qe-check"><input id="replace-regex" type="checkbox" /><span>Regex</span></label>
+            </div>
+          </div>
+          <div id="replace-error" class="res-error" style="display:none"></div>
+          <div id="replace-summary" style="font-size:12px; color:var(--text-muted);">Enter text to preview matching requests.</div>
+          <div id="replace-preview-list" class="replace-preview-list"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="replace-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="replace-apply-btn" class="btn-primary btn-sm" disabled>Replace Selected</button>
         </div>
       </div>
     </div>
