@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -62,12 +64,59 @@ jobs:
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $allTags = @(git tag --sort=-v:refname | Where-Object { $_ -and $_ -ne $tag })
+          $prevTag = if ($allTags.Count -gt 0) { $allTags[0] } else { "" }
+
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
+          $commits = @(git log $range --no-merges --pretty=format:"%s (%h)")
+
+          $feats = @()
+          $fixes = @()
+          $others = @()
+          foreach ($c in $commits) {
+            if ($c -match '^feat(\([^)]+\))?:\s*(.+)$') {
+              $feats += "- $($Matches[2])"
+            } elseif ($c -match '^fix(\([^)]+\))?:\s*(.+)$') {
+              $fixes += "- $($Matches[2])"
+            } elseif ($c -match '^[a-z]+(\([^)]+\))?:\s*(.+)$') {
+              $others += "- $c"
+            } else {
+              $others += "- $c"
+            }
+          }
+
+          $lines = @("## What's Changed", "")
+          if ($feats.Count -gt 0) {
+            $lines += "### 🚀 Features"
+            $lines += $feats
+            $lines += ""
+          }
+          if ($fixes.Count -gt 0) {
+            $lines += "### 🐛 Bug Fixes"
+            $lines += $fixes
+            $lines += ""
+          }
+          if ($others.Count -gt 0) {
+            $lines += "### 🔧 Other Changes"
+            $lines += $others
+            $lines += ""
+          }
+          if ($prevTag) {
+            $lines += "**Full Changelog**: ${{ github.server_url }}/${{ github.repository }}/compare/$prevTag...$tag"
+          }
+
+          $lines -join "`n" | Out-File -FilePath "release_notes.md" -Encoding utf8
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: LitePost ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
+          body_path: release_notes.md
           files: |
             src-tauri/target/release/LitePost-windows-x64-portable.exe
             src-tauri/target/release/bundle/nsis/*.exe
