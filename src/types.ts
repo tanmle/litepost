@@ -34,6 +34,11 @@ export interface ExtractRule {
   enabled: boolean;
 }
 
+export interface RequestDependency {
+  requestId: string;
+  onlyIfMissing?: boolean;
+}
+
 export interface RequestDraft {
   id: string;
   name: string;
@@ -45,6 +50,8 @@ export interface RequestDraft {
   auth: AuthConfig;
   body: BodyConfig;
   extracts?: ExtractRule[];
+  dependsOn?: RequestDependency[];
+  retryDepsOn401?: boolean;
   timeout_ms: number;
   lastStatus?: number;
   lastDurationMs?: number;

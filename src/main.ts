@@ -19,6 +19,7 @@ import type {
   KeyValueRow,
   MultipartFieldRow,
   Project,
+  RequestDependency,
   RequestDraft,
   RunFlow,
   WorkspaceData,
@@ -72,6 +73,7 @@ interface OpenTab {
   response: HttpResponsePayload | null;
   error: string | null;
   extractedVars: ExtractedItem[];
+  depsSummary?: string;
   isSending: boolean;
 }
 
@@ -88,7 +90,7 @@ const tabsByProject: Record<string, ProjectTabStore> = {};
 let currentDraft: RequestDraft = createEmptyDraft();
 let lastResponse: HttpResponsePayload | null = null;
 let sidebarTab: 'saved' | 'flows' | 'history' = 'saved';
-let activeReqTab: 'params' | 'headers' | 'body' | 'auth' | 'extract' = 'params';
+let activeReqTab: 'params' | 'headers' | 'body' | 'auth' | 'extract' | 'depends' = 'params';
 let activeResTab: 'body' | 'headers' | 'extracted' = 'body';
 let resViewMode: 'pretty' | 'raw' = 'pretty';
 let editingEnvId: string | null = null;
@@ -122,6 +124,7 @@ const sidebarListEl = $<HTMLDivElement>('sidebar-list');
 const sidebarSearchEl = $<HTMLInputElement>('sidebar-search');
 const btnAddFolderEl = $<HTMLButtonElement>('btn-add-folder');
 const btnBulkReplaceEl = $<HTMLButtonElement>('btn-bulk-replace');
+const btnDedupeRequestsEl = $<HTMLButtonElement>('btn-dedupe-requests');
 const btnAddFlowEl = $<HTMLButtonElement>('btn-add-flow');
 const btnClearSidebarEl = $<HTMLButtonElement>('btn-clear-sidebar');
 const savedCountEl = $<HTMLSpanElement>('saved-count');
@@ -135,6 +138,12 @@ const extractTableEl = $<HTMLDivElement>('extract-table');
 const paramsCountEl = $<HTMLSpanElement>('params-count');
 const headersCountEl = $<HTMLSpanElement>('headers-count');
 const extractCountEl = $<HTMLSpanElement>('extract-count');
+const dependsCountEl = $<HTMLSpanElement>('depends-count');
+const dependsAddSelectEl = $<HTMLSelectElement>('depends-add-select');
+const btnAddDependEl = $<HTMLButtonElement>('btn-add-depend');
+const dependsListEl = $<HTMLDivElement>('depends-list');
+const dependsRetry401CbEl = $<HTMLInputElement>('depends-retry-401-cb');
+const resDepsBadgeEl = $<HTMLSpanElement>('res-deps-badge');
 const bodyIndicatorEl = $<HTMLSpanElement>('body-indicator');
 const authIndicatorEl = $<HTMLSpanElement>('auth-indicator');
 
@@ -298,19 +307,73 @@ function syncCurrentDraftToTab(): void {
   tab.draft = collectCurrentDraft();
 }
 
-function draftContentSignature(d: RequestDraft): string {
-  return JSON.stringify({
+function normalizeDraftForCompare(d: RequestDraft) {
+  return {
     name: d.name,
     folder: d.folder || '',
     method: d.method,
     url: d.url,
-    params: d.params,
-    headers: d.headers,
+    params: (d.params || []).filter((r) => r.key.trim() || r.value.trim()),
+    headers: (d.headers || []).filter((r) => r.key.trim() || r.value.trim()),
     auth: d.auth,
     body: d.body,
-    extracts: d.extracts || [],
-    timeout_ms: d.timeout_ms,
-  });
+    extracts: (d.extracts || []).filter((r) => r.envVar.trim() || r.jsonPath.trim()),
+    dependsOn: d.dependsOn || [],
+    retryDepsOn401: Boolean(d.retryDepsOn401),
+    timeout_ms: d.timeout_ms || 30_000,
+  };
+}
+
+function draftContentSignature(d: RequestDraft): string {
+  return JSON.stringify(normalizeDraftForCompare(d));
+}
+
+function buildDraftDiffDetails(
+  draft: RequestDraft,
+  proj: Project
+): Array<{ field: string; before: string; after: string }> {
+  const saved = proj.saved.find((s) => s.id === draft.id);
+  const a = normalizeDraftForCompare(draft);
+  if (!saved) {
+    return [
+      {
+        field: 'New Request',
+        before: '(not saved yet)',
+        after: `${a.method} ${a.url || '(empty URL)'}`,
+      },
+    ];
+  }
+  const b = normalizeDraftForCompare(saved);
+  const diffs: Array<{ field: string; before: string; after: string }> = [];
+  const pushIfChanged = (field: string, beforeVal: unknown, afterVal: unknown) => {
+    const bStr = typeof beforeVal === 'string' ? beforeVal : JSON.stringify(beforeVal, null, 2);
+    const aStr = typeof afterVal === 'string' ? afterVal : JSON.stringify(afterVal, null, 2);
+    if (bStr !== aStr) {
+      diffs.push({ field, before: bStr || '(empty)', after: aStr || '(empty)' });
+    }
+  };
+  pushIfChanged('Name', b.name, a.name);
+  pushIfChanged('Folder', b.folder, a.folder);
+  pushIfChanged('Method', b.method, a.method);
+  pushIfChanged('URL', b.url, a.url);
+  pushIfChanged('Params', b.params, a.params);
+  pushIfChanged('Headers', b.headers, a.headers);
+  pushIfChanged('Auth', b.auth, a.auth);
+  pushIfChanged('Body', b.body, a.body);
+  pushIfChanged('Extract', b.extracts, a.extracts);
+  pushIfChanged(
+    'Depends',
+    { dependsOn: b.dependsOn, retryDepsOn401: b.retryDepsOn401 },
+    { dependsOn: a.dependsOn, retryDepsOn401: a.retryDepsOn401 }
+  );
+  pushIfChanged('Timeout (ms)', String(b.timeout_ms), String(a.timeout_ms));
+  return diffs;
+}
+
+function getDraftChangedFields(draft: RequestDraft, proj: Project): string[] {
+  const saved = proj.saved.find((s) => s.id === draft.id);
+  if (!saved) return ['New'];
+  return buildDraftDiffDetails(draft, proj).map((d) => d.field);
 }
 
 function isDraftDirty(draft: RequestDraft, proj: Project): boolean {
@@ -360,10 +423,19 @@ function renderRequestTabs(): void {
     tabEl.append(methodSpan, titleSpan);
 
     if (isDraftDirty(draft, proj)) {
+      const changedFields = getDraftChangedFields(draft, proj);
+      const changedText =
+        changedFields.length > 0 ? `Unsaved changes: ${changedFields.join(', ')}` : 'Unsaved changes';
+      tabEl.title = `${tabEl.title} (${changedText})`;
       const dirtyDot = document.createElement('span');
       dirtyDot.className = 'req-tab-dirty';
       dirtyDot.textContent = '•';
-      dirtyDot.title = 'Unsaved changes';
+      dirtyDot.style.cursor = 'pointer';
+      dirtyDot.title = `${changedText} — click to view diff`;
+      dirtyDot.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openUnsavedDiffModal(tab.tabId);
+      });
       tabEl.appendChild(dirtyDot);
     }
 
@@ -544,7 +616,14 @@ function closeTabsBatch(tabIds: string[]): void {
 }
 
 function openTabContextMenu(tabId: string, clientX: number, clientY: number): void {
-  const store = getProjectTabStore();
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  const targetTab = store.tabs.find((t) => t.tabId === tabId);
+  const targetDraft = targetTab
+    ? store.activeTabId === tabId
+      ? collectCurrentDraft()
+      : targetTab.draft
+    : null;
   sbContextMenuEl.innerHTML = '';
 
   const addAction = (label: string, onClick: () => void, danger = false) => {
@@ -558,6 +637,13 @@ function openTabContextMenu(tabId: string, clientX: number, clientY: number): vo
     });
     sbContextMenuEl.appendChild(btn);
   };
+
+  if (targetDraft && isDraftDirty(targetDraft, proj)) {
+    addAction('View Unsaved Diff', () => openUnsavedDiffModal(tabId));
+    const sep = document.createElement('div');
+    sep.className = 'ctx-sep';
+    sbContextMenuEl.appendChild(sep);
+  }
 
   addAction('Close Tab', () => closeTab(tabId));
   if (store.tabs.length > 1) {
@@ -719,7 +805,12 @@ function openPromptModal(title: string, initialValue: string, placeholder = ''):
   });
 }
 
-function openConfirmModal(title: string, message: string, okLabel = 'Delete'): Promise<boolean> {
+function openConfirmModal(
+  title: string,
+  message: string,
+  okLabel = 'Delete',
+  okStyle: 'danger' | 'primary' = 'danger'
+): Promise<boolean> {
   const modalEl = $<HTMLDivElement>('confirm-modal');
   const titleEl = $<HTMLElement>('confirm-modal-title');
   const msgEl = $<HTMLElement>('confirm-modal-message');
@@ -731,6 +822,7 @@ function openConfirmModal(title: string, message: string, okLabel = 'Delete'): P
     titleEl.textContent = title;
     msgEl.textContent = message;
     okBtn.textContent = okLabel;
+    okBtn.className = okStyle === 'primary' ? 'btn-primary btn-sm' : 'btn-danger btn-sm';
     modalEl.style.display = 'flex';
     okBtn.focus();
 
@@ -1163,13 +1255,16 @@ function attachEnvVarInteraction(inputEl: HTMLInputElement | HTMLTextAreaElement
 function highlightJson(jsonText: string): string {
   const escaped = escapeHtml(jsonText);
   const jsonColored = escaped.replace(
-    /(&quot;(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\&])*&quot;(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
+    /(&quot;(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\&])*&quot;(\s*:)?|\/\/[^\n]*|\/\*[\s\S]*?\*\/|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
     (match) => {
       if (match.startsWith('&quot;')) {
         if (match.endsWith(':')) {
           return `<span class="json-key">${match}</span>`;
         }
         return `<span class="json-str">${match}</span>`;
+      }
+      if (match.startsWith('//') || match.startsWith('/*')) {
+        return `<span class="json-comment">${match}</span>`;
       }
       if (match === 'true' || match === 'false') {
         return `<span class="json-bool">${match}</span>`;
@@ -1676,9 +1771,11 @@ function updateIndicators(): void {
   const eCount = (currentDraft.extracts || []).filter(
     (r) => r.enabled && r.envVar.trim() && r.jsonPath.trim()
   ).length;
+  const dCount = (currentDraft.dependsOn || []).length;
   paramsCountEl.textContent = pCount > 0 ? `(${pCount})` : '';
   headersCountEl.textContent = hCount > 0 ? `(${hCount})` : '';
   extractCountEl.textContent = eCount > 0 ? `(${eCount})` : '';
+  dependsCountEl.textContent = dCount > 0 ? `(${dCount})` : '';
   bodyIndicatorEl.style.display = currentDraft.body.type !== 'none' ? 'inline-block' : 'none';
   authIndicatorEl.style.display = currentDraft.auth.type !== 'none' ? 'inline-block' : 'none';
   if (workspace.projects.length > 0) {
@@ -1890,8 +1987,152 @@ function loadDraftIntoUi(draft: RequestDraft): void {
   renderBodySection();
   renderAuthSection();
   renderExtractTable(currentDraft.extracts);
+  renderDependsSection();
   renderSidebar();
 }
+
+function renderDependsSection(): void {
+  const proj = getActiveProject();
+  if (!currentDraft.dependsOn) currentDraft.dependsOn = [];
+  const deps = currentDraft.dependsOn;
+  dependsRetry401CbEl.checked = Boolean(currentDraft.retryDepsOn401);
+
+  const existingIds = new Set(deps.map((d) => d.requestId));
+  dependsAddSelectEl.innerHTML = '';
+  const available = proj.saved.filter(
+    (s) => s.id !== currentDraft.id && !existingIds.has(s.id)
+  );
+  if (available.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '(No other saved requests available)';
+    dependsAddSelectEl.appendChild(opt);
+    btnAddDependEl.disabled = true;
+  } else {
+    btnAddDependEl.disabled = false;
+    available.forEach((s) => {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      const prefix = s.folder ? `[${s.folder}] ` : '';
+      opt.textContent = `${s.method} · ${prefix}${s.name || s.url || 'Untitled'}`;
+      dependsAddSelectEl.appendChild(opt);
+    });
+  }
+
+  dependsListEl.innerHTML = '';
+  if (deps.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'padding:14px; text-align:center; color:var(--text-dim); font-size:12px; border:1px dashed var(--border); border-radius:6px;';
+    empty.textContent = 'No dependencies configured.';
+    dependsListEl.appendChild(empty);
+    updateIndicators();
+    return;
+  }
+
+  const byId = new Map(proj.saved.map((s) => [s.id, s]));
+  deps.forEach((dep, idx) => {
+    const target = byId.get(dep.requestId);
+    const row = document.createElement('div');
+    row.className = 'depends-row';
+
+    const idxSpan = document.createElement('span');
+    idxSpan.className = 'runner-idx';
+    idxSpan.textContent = String(idx + 1);
+
+    const methodSpan = document.createElement('span');
+    methodSpan.className = `method-tag method-${target ? target.method : 'GET'}`;
+    methodSpan.textContent = target ? target.method : '?';
+
+    const info = document.createElement('div');
+    info.className = 'depends-info';
+    const title = document.createElement('div');
+    title.className = 'depends-title';
+    if (target) {
+      const prefix = target.folder ? `[${target.folder}] ` : '';
+      title.textContent = `${prefix}${target.name || target.url || 'Untitled'}`;
+    } else {
+      title.textContent = '(Missing saved request)';
+      title.style.color = 'var(--red)';
+    }
+
+    const varsEl = document.createElement('div');
+    varsEl.className = 'depends-vars';
+    if (target) {
+      const extracted = (target.extracts || [])
+        .filter((r) => r.enabled && r.envVar.trim() && r.jsonPath.trim())
+        .map((r) => `{{${r.envVar.trim()}}}`);
+      varsEl.textContent =
+        extracted.length > 0
+          ? `Extracts: ${extracted.join(', ')}`
+          : 'No extract rules on this request';
+    }
+    info.append(title, varsEl);
+
+    const skipLabel = document.createElement('label');
+    skipLabel.className = 'qe-check';
+    skipLabel.style.cssText = 'font-size:11.5px; white-space:nowrap;';
+    skipLabel.setAttribute('data-tip', 'Skip if extracted variables already exist in active Environment');
+    const skipCb = document.createElement('input');
+    skipCb.type = 'checkbox';
+    skipCb.checked = Boolean(dep.onlyIfMissing);
+    skipCb.addEventListener('change', () => {
+      dep.onlyIfMissing = skipCb.checked;
+      updateIndicators();
+    });
+    const skipTxt = document.createElement('span');
+    skipTxt.textContent = 'Only if missing';
+    skipLabel.append(skipCb, skipTxt);
+
+    const upBtn = document.createElement('button');
+    upBtn.className = 'btn-ghost btn-xs';
+    upBtn.textContent = '↑';
+    upBtn.disabled = idx === 0;
+    upBtn.addEventListener('click', () => {
+      const [moved] = deps.splice(idx, 1);
+      deps.splice(idx - 1, 0, moved);
+      renderDependsSection();
+    });
+
+    const downBtn = document.createElement('button');
+    downBtn.className = 'btn-ghost btn-xs';
+    downBtn.textContent = '↓';
+    downBtn.disabled = idx === deps.length - 1;
+    downBtn.addEventListener('click', () => {
+      const [moved] = deps.splice(idx, 1);
+      deps.splice(idx + 1, 0, moved);
+      renderDependsSection();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'btn-ghost btn-xs text-red';
+    delBtn.textContent = '×';
+    delBtn.title = 'Remove dependency';
+    delBtn.addEventListener('click', () => {
+      deps.splice(idx, 1);
+      renderDependsSection();
+    });
+
+    row.append(idxSpan, methodSpan, info, skipLabel, upBtn, downBtn, delBtn);
+    dependsListEl.appendChild(row);
+  });
+
+  updateIndicators();
+}
+
+btnAddDependEl.addEventListener('click', () => {
+  const reqId = dependsAddSelectEl.value;
+  if (!reqId) return;
+  if (!currentDraft.dependsOn) currentDraft.dependsOn = [];
+  if (!currentDraft.dependsOn.some((d) => d.requestId === reqId)) {
+    currentDraft.dependsOn.push({ requestId: reqId, onlyIfMissing: true });
+  }
+  renderDependsSection();
+});
+
+dependsRetry401CbEl.addEventListener('change', () => {
+  currentDraft.retryDepsOn401 = dependsRetry401CbEl.checked;
+  updateIndicators();
+});
 
 let draggingSavedId: string | null = null;
 
@@ -1971,6 +2212,13 @@ function createSidebarItemRow(item: RequestDraft, proj: Project): HTMLDivElement
   del.addEventListener('click', async (e) => {
     e.stopPropagation();
     if (sidebarTab === 'saved') {
+      const label = item.name || item.url || 'Untitled Request';
+      const ok = await openConfirmModal(
+        'Delete Request',
+        `Delete saved request "${item.method} ${label}"?`,
+        'Delete Request'
+      );
+      if (!ok) return;
       proj.saved = proj.saved.filter((x) => x.id !== item.id);
     } else {
       proj.history = proj.history.filter((x) => x.id !== item.id);
@@ -2013,6 +2261,7 @@ function renderSidebar(): void {
   historyCountEl.textContent = String(proj.history.length);
   btnAddFolderEl.style.display = sidebarTab === 'saved' ? 'inline-block' : 'none';
   btnBulkReplaceEl.style.display = sidebarTab === 'saved' ? 'inline-block' : 'none';
+  btnDedupeRequestsEl.style.display = sidebarTab === 'saved' ? 'inline-block' : 'none';
   btnAddFlowEl.style.display = sidebarTab === 'flows' ? 'inline-block' : 'none';
   btnClearSidebarEl.style.display =
     sidebarTab === 'history' && proj.history.length > 0 ? 'inline-block' : 'none';
@@ -2193,6 +2442,15 @@ function renderSidebar(): void {
     delBtn.title = 'Delete Folder (keep requests)';
     delBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
+      const count = itemsInFolder.length;
+      const ok = await openConfirmModal(
+        'Delete Folder',
+        count > 0
+          ? `Delete folder "${folderName}"? Its ${count} request${count === 1 ? '' : 's'} will be moved out to root.`
+          : `Delete empty folder "${folderName}"?`,
+        'Delete Folder'
+      );
+      if (!ok) return;
       proj.folders = (proj.folders || []).filter((f) => f !== folderName);
       proj.saved.forEach((item) => {
         if (item.folder === folderName) delete item.folder;
@@ -2609,6 +2867,13 @@ function renderResponse(): void {
   }
 
   resMetaEl.style.display = 'flex';
+  if (tab.depsSummary) {
+    resDepsBadgeEl.style.display = 'inline-block';
+    resDepsBadgeEl.textContent = tab.depsSummary;
+    resDepsBadgeEl.title = 'Prerequisite dependencies for this request';
+  } else {
+    resDepsBadgeEl.style.display = 'none';
+  }
   if (tab.extractedVars.length > 0) {
     resExtractedEl.style.display = 'inline-block';
     resExtractedEl.textContent = `Extracted: ${tab.extractedVars.length}`;
@@ -2774,6 +3039,83 @@ function buildResolvedPayload(draft: RequestDraft) {
   };
 }
 
+function hasAllExtractedVarsInEnv(depDraft: RequestDraft): boolean {
+  const rules = (depDraft.extracts || []).filter(
+    (r) => r.enabled && r.envVar.trim() && r.jsonPath.trim()
+  );
+  if (rules.length === 0) return false;
+  const envMap = getActiveEnvMap();
+  return rules.every((r) => {
+    const val = envMap[r.envVar.trim()];
+    return val !== undefined && val !== '';
+  });
+}
+
+async function resolveAndRunDependencies(
+  rootDraft: RequestDraft,
+  proj: Project,
+  options: {
+    forceRun?: boolean;
+    alreadyRanIds?: Set<string>;
+    onProgress?: (msg: string) => void;
+  } = {}
+): Promise<string[]> {
+  const visitedInRun = new Set<string>(options.alreadyRanIds || []);
+  const visiting = new Set<string>([rootDraft.id]);
+  const byId = new Map(proj.saved.map((s) => [s.id, s]));
+  const summaryParts: string[] = [];
+
+  async function runDepList(deps: RequestDependency[] | undefined): Promise<void> {
+    if (!deps || deps.length === 0) return;
+    for (const dep of deps) {
+      const depDraft = byId.get(dep.requestId);
+      if (!depDraft) {
+        throw new Error(`Dependency request (${dep.requestId}) not found in Saved requests.`);
+      }
+      const depName = depDraft.name || depDraft.url || 'Untitled';
+      if (visiting.has(depDraft.id)) {
+        throw new Error(`Circular dependency detected involving "${depName}".`);
+      }
+      if (visitedInRun.has(depDraft.id)) {
+        continue;
+      }
+
+      visiting.add(depDraft.id);
+      await runDepList(depDraft.dependsOn);
+
+      if (!options.forceRun && dep.onlyIfMissing && hasAllExtractedVarsInEnv(depDraft)) {
+        visitedInRun.add(depDraft.id);
+        visiting.delete(depDraft.id);
+        summaryParts.push(`${depName} (cached)`);
+        continue;
+      }
+
+      options.onProgress?.(`Dep: ${depName}...`);
+      const depHistory: RequestDraft = { ...structuredClone(depDraft), id: uid() };
+      proj.history = [depHistory, ...proj.history].slice(0, 50);
+
+      const depPayload = buildResolvedPayload(depDraft);
+      const depRes = await invoke<HttpResponsePayload>('send_http_request', { payload: depPayload });
+      depHistory.lastStatus = depRes.status;
+      depHistory.lastDurationMs = depRes.duration_ms;
+      applyResponseExtractions(depDraft, depRes);
+
+      if (depRes.status >= 400) {
+        visiting.delete(depDraft.id);
+        throw new Error(`Dependency "${depName}" failed with HTTP ${depRes.status}.`);
+      }
+
+      visitedInRun.add(depDraft.id);
+      options.alreadyRanIds?.add(depDraft.id);
+      visiting.delete(depDraft.id);
+      summaryParts.push(`${depName} (${depRes.duration_ms}ms)`);
+    }
+  }
+
+  await runDepList(rootDraft.dependsOn);
+  return summaryParts;
+}
+
 async function handleSendRequest(): Promise<void> {
   const sendingTab = getActiveTab();
   if (sendingTab.isSending) return;
@@ -2784,6 +3126,7 @@ async function handleSendRequest(): Promise<void> {
   if (!draft.url) {
     sendingTab.response = null;
     sendingTab.error = 'Please enter a request URL.';
+    sendingTab.depsSummary = undefined;
     renderResponse();
     reqUrlEl.focus();
     return;
@@ -2791,28 +3134,63 @@ async function handleSendRequest(): Promise<void> {
 
   sendingTab.isSending = true;
   sendingTab.error = null;
+  sendingTab.depsSummary = undefined;
   renderResponse();
 
   const proj = getActiveProject();
-  const historyEntry: RequestDraft = { ...structuredClone(draft), id: uid() };
-  proj.history = [historyEntry, ...proj.history].slice(0, 50);
-  renderSidebar();
-  void persistWorkspace();
 
   try {
-    const payload = buildResolvedPayload(draft);
-    const res = await invoke<HttpResponsePayload>('send_http_request', { payload });
+    let depParts: string[] = [];
+    if ((draft.dependsOn || []).length > 0) {
+      depParts = await resolveAndRunDependencies(draft, proj, {
+        onProgress: (msg) => {
+          btnSendEl.textContent = msg;
+        },
+      });
+      btnSendEl.textContent = 'Sending...';
+    }
+
+    const historyEntry: RequestDraft = { ...structuredClone(draft), id: uid() };
+    proj.history = [historyEntry, ...proj.history].slice(0, 50);
+    renderSidebar();
+    void persistWorkspace();
+
+    let payload = buildResolvedPayload(draft);
+    let res = await invoke<HttpResponsePayload>('send_http_request', { payload });
+    historyEntry.lastStatus = res.status;
+    historyEntry.lastDurationMs = res.duration_ms;
+
+    if (res.status === 401 && draft.retryDepsOn401 && (draft.dependsOn || []).length > 0) {
+      const refreshedParts = await resolveAndRunDependencies(draft, proj, {
+        forceRun: true,
+        onProgress: (msg) => {
+          btnSendEl.textContent = `401 -> ${msg}`;
+        },
+      });
+      btnSendEl.textContent = 'Retrying...';
+      payload = buildResolvedPayload(draft);
+      res = await invoke<HttpResponsePayload>('send_http_request', { payload });
+      const retryHistory: RequestDraft = {
+        ...structuredClone(draft),
+        id: uid(),
+        lastStatus: res.status,
+        lastDurationMs: res.duration_ms,
+      };
+      proj.history = [retryHistory, ...proj.history].slice(0, 50);
+      depParts = refreshedParts.map((p) => `${p} · 401 retry`);
+    }
+
     sendingTab.response = res;
     sendingTab.error = null;
     sendingTab.extractedVars = applyResponseExtractions(draft, res);
-    historyEntry.lastStatus = res.status;
-    historyEntry.lastDurationMs = res.duration_ms;
+    sendingTab.depsSummary = depParts.length > 0 ? `Deps: ${depParts.join(', ')}` : undefined;
     renderSidebar();
     void persistWorkspace();
   } catch (err) {
     sendingTab.response = null;
     sendingTab.error = String(err);
     sendingTab.extractedVars = [];
+    renderSidebar();
   } finally {
     sendingTab.isSending = false;
     if (getActiveTab().tabId === sendingTab.tabId) {
@@ -3382,9 +3760,12 @@ document.querySelectorAll<HTMLButtonElement>('[data-req-tab]').forEach((btn) => 
   btn.addEventListener('click', () => {
     activeReqTab = btn.getAttribute('data-req-tab') as typeof activeReqTab;
     document.querySelectorAll('[data-req-tab]').forEach((b) => b.classList.toggle('active', b === btn));
-    (['params', 'headers', 'body', 'auth', 'extract'] as const).forEach((t) => {
+    (['params', 'headers', 'body', 'auth', 'extract', 'depends'] as const).forEach((t) => {
       $(`tab-${t}`).classList.toggle('active', t === activeReqTab);
     });
+    if (activeReqTab === 'depends') {
+      renderDependsSection();
+    }
   });
 });
 
@@ -4579,7 +4960,9 @@ window.addEventListener('keydown', (e) => {
     cmdModalEl.style.display !== 'none' ||
     exportProjModalEl.style.display !== 'none' ||
     runnerModalEl.style.display !== 'none' ||
-    replaceModalEl.style.display !== 'none'
+    replaceModalEl.style.display !== 'none' ||
+    dedupeModalEl.style.display !== 'none' ||
+    unsavedDiffModalEl.style.display !== 'none'
   ) {
     if (e.key === 'Escape' && acState) {
       hideAutocomplete();
@@ -4605,6 +4988,10 @@ window.addEventListener('keydown', (e) => {
       closeRunnerModal();
     } else if (e.key === 'Escape' && replaceModalEl.style.display !== 'none') {
       closeReplaceModal();
+    } else if (e.key === 'Escape' && dedupeModalEl.style.display !== 'none') {
+      closeDedupeModal();
+    } else if (e.key === 'Escape' && unsavedDiffModalEl.style.display !== 'none') {
+      closeUnsavedDiffModal();
     }
     return;
   }
@@ -4822,10 +5209,13 @@ function renderUnsavedList(): void {
 
     const label = document.createElement('span');
     label.className = 'unsaved-row-label';
+    const baseName = draft.name || draft.url || 'Untitled Request';
+    const changed = getDraftChangedFields(draft, proj);
+    const diffHint = changed.length > 0 ? ` [${changed.join(', ')}]` : '';
     label.textContent =
       unsavedModalMode === 'tab'
-        ? draft.name || draft.url || 'Untitled Request'
-        : `${draft.name || draft.url || 'Untitled Request'} (${proj.name})`;
+        ? `${baseName}${diffHint}`
+        : `${baseName}${diffHint} (${proj.name})`;
 
     li.append(m, label);
 
@@ -5368,6 +5758,8 @@ async function runFolderSequence(): Promise<void> {
   const delayMs = Math.max(0, Number(runnerDelayInputEl.value) || 0);
   const stopOnError = runnerStopOnErrorEl.checked;
   const startedAt = performance.now();
+  const proj = getActiveProject();
+  const runnerExecutedIds = new Set<string>();
 
   for (let i = 0; i < runnerSteps.length; i++) {
     if (runnerAbort) break;
@@ -5380,6 +5772,11 @@ async function runFolderSequence(): Promise<void> {
     renderRunnerDetail();
 
     try {
+      if ((step.draft.dependsOn || []).length > 0) {
+        await resolveAndRunDependencies(step.draft, proj, {
+          alreadyRanIds: runnerExecutedIds,
+        });
+      }
       const payload = buildResolvedPayload(step.draft);
       const res = await invoke<HttpResponsePayload>('send_http_request', { payload });
       step.statusCode = res.status;
@@ -5389,6 +5786,9 @@ async function runFolderSequence(): Promise<void> {
       step.isJson = res.is_json;
       step.extracted = applyResponseExtractions(step.draft, res);
       step.status = res.status >= 200 && res.status < 400 ? 'pass' : 'fail';
+      if (step.status === 'pass') {
+        runnerExecutedIds.add(step.draft.id);
+      }
     } catch (err) {
       step.status = 'fail';
       step.errorMsg = String(err);
@@ -5833,9 +6233,32 @@ replaceModalEl.addEventListener('click', (e) => {
   el.addEventListener('input', updateReplacePreview)
 );
 
+let toastTimer: number | null = null;
+function showToast(message: string, durationMs = 3000): void {
+  const toastEl = $<HTMLDivElement>('ui-toast');
+  toastEl.textContent = message;
+  toastEl.style.display = 'block';
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toastEl.style.display = 'none';
+    toastTimer = null;
+  }, durationMs);
+}
+
 replaceApplyBtnEl.addEventListener('click', async () => {
   const selected = replaceCandidates.filter((c) => c.selected);
   if (selected.length === 0) return;
+
+  const totalChanges = selected.reduce((acc, c) => acc + c.changes.length, 0);
+  const ok = await openConfirmModal(
+    'Confirm Bulk Replace',
+    `Apply ${totalChanges} field replacement${totalChanges === 1 ? '' : 's'} across ${selected.length} request${selected.length === 1 ? '' : 's'}?`,
+    'Replace Selected',
+    'primary'
+  );
+  if (!ok) return;
 
   const proj = getActiveProject();
   const store = getProjectTabStore(proj.id);
@@ -5863,6 +6286,263 @@ replaceApplyBtnEl.addEventListener('click', async () => {
   refreshAllHighlights();
   await persistWorkspace();
   closeReplaceModal();
+  showToast(
+    `✓ Replaced ${totalChanges} field${totalChanges === 1 ? '' : 's'} across ${selected.length} request${selected.length === 1 ? '' : 's'}.`
+  );
+});
+
+// Find & Remove Duplicates Modal
+const dedupeModalEl = $<HTMLDivElement>('dedupe-modal');
+const dedupeModeSelectEl = $<HTMLSelectElement>('dedupe-mode-select');
+const dedupeSameFolderCbEl = $<HTMLInputElement>('dedupe-same-folder-cb');
+const dedupeAutoSelectBtnEl = $<HTMLButtonElement>('dedupe-auto-select-btn');
+const dedupeSummaryEl = $<HTMLDivElement>('dedupe-summary');
+const dedupeListEl = $<HTMLDivElement>('dedupe-list');
+const dedupeDeleteBtnEl = $<HTMLButtonElement>('dedupe-delete-btn');
+
+let dedupeGroups: Array<{ signature: string; items: RequestDraft[] }> = [];
+let dedupeSelectedIds = new Set<string>();
+
+function buildDuplicateSignature(item: RequestDraft): string {
+  const parts = [item.method, item.url.trim()];
+  if (dedupeSameFolderCbEl.checked) {
+    parts.push(`folder:${item.folder || ''}`);
+  }
+  if (dedupeModeSelectEl.value === 'method-url-body') {
+    parts.push(`body:${JSON.stringify(item.body)}`);
+  }
+  return parts.join('|');
+}
+
+function updateDedupeSummary(): void {
+  const totalDupes = dedupeGroups.reduce((acc, g) => acc + g.items.length - 1, 0);
+  if (dedupeGroups.length === 0) {
+    dedupeSummaryEl.textContent = 'No duplicate requests found in this project.';
+  } else {
+    dedupeSummaryEl.textContent = `Found ${dedupeGroups.length} duplicate group${dedupeGroups.length === 1 ? '' : 's'} (${totalDupes} extra cop${totalDupes === 1 ? 'y' : 'ies'}). Selected ${dedupeSelectedIds.size} to delete.`;
+  }
+  dedupeDeleteBtnEl.disabled = dedupeSelectedIds.size === 0;
+  dedupeDeleteBtnEl.textContent =
+    dedupeSelectedIds.size > 0
+      ? `Delete Selected (${dedupeSelectedIds.size})`
+      : 'Delete Selected';
+}
+
+function renderDedupeList(): void {
+  dedupeListEl.innerHTML = '';
+  if (dedupeGroups.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'padding:28px; text-align:center; color:var(--text-muted); font-size:12px;';
+    empty.textContent = 'All saved requests are unique based on the selected criteria.';
+    dedupeListEl.appendChild(empty);
+    updateDedupeSummary();
+    return;
+  }
+
+  dedupeGroups.forEach((group) => {
+    const first = group.items[0];
+    const groupEl = document.createElement('div');
+    groupEl.className = 'dedupe-group';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'dedupe-group-title';
+    const m = document.createElement('span');
+    m.className = `method-tag method-${first.method}`;
+    m.textContent = first.method;
+    const urlSpan = document.createElement('span');
+    urlSpan.style.cssText = 'flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+    urlSpan.textContent = first.url || '(empty URL)';
+    const countSpan = document.createElement('span');
+    countSpan.className = 'tag';
+    countSpan.textContent = `${group.items.length} copies`;
+    titleEl.append(m, urlSpan, countSpan);
+    groupEl.appendChild(titleEl);
+
+    group.items.forEach((item) => {
+      const row = document.createElement('label');
+      row.className = 'dedupe-item';
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = dedupeSelectedIds.has(item.id);
+
+      const keepBadge = document.createElement('span');
+      keepBadge.className = 'dedupe-keep-badge';
+      keepBadge.textContent = 'Keep';
+      keepBadge.style.display = cb.checked ? 'none' : 'inline-block';
+
+      cb.addEventListener('change', () => {
+        if (cb.checked) dedupeSelectedIds.add(item.id);
+        else dedupeSelectedIds.delete(item.id);
+        keepBadge.style.display = cb.checked ? 'none' : 'inline-block';
+        updateDedupeSummary();
+      });
+
+      const nameSpan = document.createElement('span');
+      nameSpan.style.cssText = 'flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+      const folderPrefix = item.folder ? `[${item.folder}] ` : '';
+      nameSpan.textContent = `${folderPrefix}${item.name || 'Untitled Request'}`;
+
+      row.append(cb, nameSpan, keepBadge);
+      groupEl.appendChild(row);
+    });
+
+    dedupeListEl.appendChild(groupEl);
+  });
+
+  updateDedupeSummary();
+}
+
+function scanDuplicates(autoSelect = true): void {
+  const proj = getActiveProject();
+  const buckets = new Map<string, RequestDraft[]>();
+  proj.saved.forEach((item) => {
+    const sig = buildDuplicateSignature(item);
+    const arr = buckets.get(sig) || [];
+    arr.push(item);
+    buckets.set(sig, arr);
+  });
+
+  dedupeGroups = Array.from(buckets.entries())
+    .filter(([, items]) => items.length > 1)
+    .map(([signature, items]) => ({ signature, items }));
+
+  if (autoSelect) {
+    dedupeSelectedIds = new Set<string>();
+    dedupeGroups.forEach((g) => {
+      g.items.slice(1).forEach((item) => dedupeSelectedIds.add(item.id));
+    });
+  }
+  renderDedupeList();
+}
+
+function openDedupeModal(): void {
+  dedupeModalEl.style.display = 'flex';
+  scanDuplicates(true);
+}
+
+function closeDedupeModal(): void {
+  dedupeModalEl.style.display = 'none';
+}
+
+btnDedupeRequestsEl.addEventListener('click', openDedupeModal);
+$<HTMLButtonElement>('dedupe-modal-close').addEventListener('click', closeDedupeModal);
+$<HTMLButtonElement>('dedupe-modal-cancel').addEventListener('click', closeDedupeModal);
+dedupeModalEl.addEventListener('click', (e) => {
+  if (e.target === dedupeModalEl) closeDedupeModal();
+});
+dedupeModeSelectEl.addEventListener('change', () => scanDuplicates(true));
+dedupeSameFolderCbEl.addEventListener('change', () => scanDuplicates(true));
+dedupeAutoSelectBtnEl.addEventListener('click', () => scanDuplicates(true));
+
+dedupeDeleteBtnEl.addEventListener('click', async () => {
+  const count = dedupeSelectedIds.size;
+  if (count === 0) return;
+
+  const ok = await openConfirmModal(
+    'Delete Duplicate Requests',
+    `Delete ${count} selected duplicate request${count === 1 ? '' : 's'}?`,
+    'Delete Selected'
+  );
+  if (!ok) return;
+
+  const proj = getActiveProject();
+  proj.saved = proj.saved.filter((item) => !dedupeSelectedIds.has(item.id));
+  renderSidebar();
+  await persistWorkspace();
+  closeDedupeModal();
+  showToast(`✓ Removed ${count} duplicate request${count === 1 ? '' : 's'}.`);
+});
+
+// Unsaved Changes Diff Modal
+const unsavedDiffModalEl = $<HTMLDivElement>('unsaved-diff-modal');
+const unsavedDiffTitleEl = $<HTMLElement>('unsaved-diff-title');
+const unsavedDiffSubtitleEl = $<HTMLDivElement>('unsaved-diff-subtitle');
+const unsavedDiffListEl = $<HTMLDivElement>('unsaved-diff-list');
+let unsavedDiffTabId = '';
+
+function closeUnsavedDiffModal(): void {
+  unsavedDiffModalEl.style.display = 'none';
+}
+
+function openUnsavedDiffModal(tabId: string): void {
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  const tab = store.tabs.find((t) => t.tabId === tabId);
+  if (!tab) return;
+
+  const draft = store.activeTabId === tabId ? collectCurrentDraft() : tab.draft;
+  if (store.activeTabId === tabId) tab.draft = draft;
+
+  unsavedDiffTabId = tabId;
+  const label = draft.name || draft.url || 'Untitled Request';
+  unsavedDiffTitleEl.textContent = `Unsaved Diff — ${draft.method} ${label}`;
+  const diffs = buildDraftDiffDetails(draft, proj);
+  unsavedDiffSubtitleEl.textContent =
+    diffs.length > 0
+      ? `${diffs.length} changed field${diffs.length === 1 ? '' : 's'} compared to Saved version:`
+      : 'No differences compared to Saved version.';
+
+  unsavedDiffListEl.innerHTML = '';
+  if (diffs.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'padding:24px; text-align:center; color:var(--text-muted); font-size:12px;';
+    empty.textContent = 'Everything matches the saved request.';
+    unsavedDiffListEl.appendChild(empty);
+  } else {
+    diffs.forEach((d) => {
+      const row = document.createElement('div');
+      row.className = 'replace-preview-row';
+      const fieldTitle = document.createElement('div');
+      fieldTitle.style.cssText = 'font-size:12px; font-weight:600; color:var(--text);';
+      fieldTitle.textContent = d.field;
+      const oldEl = document.createElement('div');
+      oldEl.className = 'replace-diff-line old';
+      oldEl.textContent = `- ${d.before}`;
+      const newEl = document.createElement('div');
+      newEl.className = 'replace-diff-line new';
+      newEl.textContent = `+ ${d.after}`;
+      row.append(fieldTitle, oldEl, newEl);
+      unsavedDiffListEl.appendChild(row);
+    });
+  }
+
+  unsavedDiffModalEl.style.display = 'flex';
+}
+
+$<HTMLButtonElement>('unsaved-diff-close').addEventListener('click', closeUnsavedDiffModal);
+$<HTMLButtonElement>('unsaved-diff-cancel').addEventListener('click', closeUnsavedDiffModal);
+unsavedDiffModalEl.addEventListener('click', (e) => {
+  if (e.target === unsavedDiffModalEl) closeUnsavedDiffModal();
+});
+
+$<HTMLButtonElement>('unsaved-diff-save').addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  const tab = store.tabs.find((t) => t.tabId === unsavedDiffTabId);
+  if (!tab) return;
+  const draft = store.activeTabId === tab.tabId ? collectCurrentDraft() : tab.draft;
+  saveSingleTabDraft(proj, tab, draft);
+  renderSidebar();
+  renderRequestTabs();
+  await persistWorkspace();
+  closeUnsavedDiffModal();
+  showToast('✓ Saved changes.');
+});
+
+$<HTMLButtonElement>('unsaved-diff-discard').addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const store = getProjectTabStore(proj.id);
+  const tab = store.tabs.find((t) => t.tabId === unsavedDiffTabId);
+  if (!tab) return;
+  discardSingleTabDraft(proj, tab);
+  if (store.activeTabId === tab.tabId) {
+    loadDraftIntoUi(tab.draft);
+  }
+  renderRequestTabs();
+  await persistWorkspace();
+  closeUnsavedDiffModal();
+  showToast('Discarded unsaved changes.');
 });
 
 // Init

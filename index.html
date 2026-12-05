@@ -42,6 +42,7 @@
         <div class="sidebar-toolbar">
           <input id="sidebar-search" type="text" class="input-search" placeholder="Filter requests..." />
           <button id="btn-bulk-replace" class="btn-ghost btn-xs" data-tip="Find & Replace across saved requests">⇄</button>
+          <button id="btn-dedupe-requests" class="btn-ghost btn-xs" data-tip="Find & Remove Duplicate Requests">Dup</button>
           <button id="btn-add-folder" class="btn-ghost btn-xs" title="New Folder">+ Folder</button>
           <button id="btn-add-flow" class="btn-ghost btn-xs" title="New Run Flow" style="display: none;">+ Flow</button>
           <button id="btn-clear-sidebar" class="btn-ghost btn-xs" title="Clear History" style="display: none;">Clear</button>
@@ -123,6 +124,7 @@
               <button class="pane-tab" data-req-tab="body">Body <span id="body-indicator" class="tab-dot" style="display:none"></span></button>
               <button class="pane-tab" data-req-tab="auth">Auth <span id="auth-indicator" class="tab-dot" style="display:none"></span></button>
               <button class="pane-tab" data-req-tab="extract">Extract <span id="extract-count" class="tab-pill"></span></button>
+              <button class="pane-tab" data-req-tab="depends">Depends <span id="depends-count" class="tab-pill"></span></button>
             </div>
 
             <div class="pane-content">
@@ -199,6 +201,21 @@
                 <div id="extract-table" class="kv-table"></div>
                 <button id="btn-add-extract" class="btn-ghost btn-sm mt-8">+ Add Rule</button>
               </div>
+
+              <div id="tab-depends" class="tab-panel">
+                <div class="extract-hint">
+                  Run prerequisite Saved requests in order before sending this request (e.g. Login to extract <code>{{token}}</code>).
+                </div>
+                <div class="depends-add-bar">
+                  <select id="depends-add-select" class="select-sm" style="flex:1; min-width:0;"></select>
+                  <button id="btn-add-depend" class="btn-secondary btn-sm">+ Add Dependency</button>
+                </div>
+                <div id="depends-list" class="depends-list"></div>
+                <label class="qe-check" style="margin-top:8px;">
+                  <input id="depends-retry-401-cb" type="checkbox" />
+                  <span>Re-run dependencies and retry once if this request returns <code>401 Unauthorized</code></span>
+                </label>
+              </div>
             </div>
           </div>
 
@@ -211,6 +228,7 @@
                 <button class="pane-tab" data-res-tab="extracted">Extracted <span id="res-extracted-count" class="tab-pill"></span></button>
               </div>
               <div id="res-meta" class="res-meta" style="display:none">
+                <span id="res-deps-badge" class="extracted-badge" style="display:none"></span>
                 <span id="res-extracted" class="extracted-badge" style="display:none"></span>
                 <span id="res-status" class="status-badge">200 OK</span>
                 <span class="meta-item">Time: <strong id="res-time">0 ms</strong></span>
@@ -305,7 +323,7 @@
     </div>
 
     <!-- Reusable Confirm Modal -->
-    <div id="confirm-modal" class="modal-backdrop" style="display:none">
+    <div id="confirm-modal" class="modal-backdrop" style="display:none; z-index: 150;">
       <div class="modal-card modal-sm">
         <div class="modal-header">
           <h3 id="confirm-modal-title">Confirm</h3>
@@ -562,6 +580,7 @@
 
     <!-- Fast Custom UI Tooltip -->
     <div id="ui-tooltip" class="ui-tooltip" style="display:none"></div>
+    <div id="ui-toast" class="ui-toast" style="display:none"></div>
 
     <!-- Unsaved Changes Modal -->
     <div id="unsaved-modal" class="modal-backdrop" style="display:none">
@@ -675,6 +694,58 @@
         <div class="modal-footer">
           <button id="replace-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
           <button id="replace-apply-btn" class="btn-primary btn-sm" disabled>Replace Selected</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Find & Remove Duplicates Modal -->
+    <div id="dedupe-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-lg" style="height: 540px; max-height: 86vh;">
+        <div class="modal-header">
+          <h3>Find &amp; Remove Duplicate Requests</h3>
+          <button id="dedupe-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body" style="flex:1; min-height:0; overflow:hidden; gap:10px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; flex-shrink:0;">
+            <div class="replace-fields">
+              <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-muted);">
+                Match by
+                <select id="dedupe-mode-select" class="select-sm">
+                  <option value="method-url">Method + URL</option>
+                  <option value="method-url-body">Method + URL + Body</option>
+                </select>
+              </label>
+              <label class="qe-check"><input id="dedupe-same-folder-cb" type="checkbox" /><span>Within same folder only</span></label>
+            </div>
+            <button id="dedupe-auto-select-btn" class="btn-secondary btn-xs">Auto-select Duplicates (Keep 1st)</button>
+          </div>
+          <div id="dedupe-summary" style="font-size:12px; color:var(--text-muted); flex-shrink:0;">Scanning...</div>
+          <div id="dedupe-list" class="replace-preview-list"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="dedupe-modal-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="dedupe-delete-btn" class="btn-danger btn-sm" disabled>Delete Selected</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Unsaved Diff Modal -->
+    <div id="unsaved-diff-modal" class="modal-backdrop" style="display:none">
+      <div class="modal-card modal-lg" style="height: 520px; max-height: 86vh;">
+        <div class="modal-header">
+          <h3 id="unsaved-diff-title">Unsaved Changes Diff</h3>
+          <button id="unsaved-diff-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body" style="flex:1; min-height:0; overflow:hidden; gap:8px;">
+          <div id="unsaved-diff-subtitle" style="font-size:12px; color:var(--text-muted); flex-shrink:0;"></div>
+          <div id="unsaved-diff-list" class="replace-preview-list"></div>
+        </div>
+        <div class="modal-footer" style="justify-content:space-between;">
+          <button id="unsaved-diff-discard" class="btn-danger btn-sm">Discard Changes</button>
+          <div style="display:flex; gap:8px;">
+            <button id="unsaved-diff-cancel" class="btn-ghost btn-sm">Close</button>
+            <button id="unsaved-diff-save" class="btn-primary btn-sm">Save Now</button>
+          </div>
         </div>
       </div>
     </div>
