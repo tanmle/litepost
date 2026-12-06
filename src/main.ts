@@ -12,6 +12,7 @@ import { parsePostmanJson } from './postman';
 import type {
   AuthConfig,
   BodyConfig,
+  EnvProfile,
   EnvironmentConfig,
   ExtractRule,
   HttpMethod,
@@ -94,6 +95,7 @@ let activeReqTab: 'params' | 'headers' | 'body' | 'auth' | 'extract' | 'depends'
 let activeResTab: 'body' | 'headers' | 'extracted' = 'body';
 let resViewMode: 'pretty' | 'raw' = 'pretty';
 let editingEnvId: string | null = null;
+let editingProfileId: string | null = null;
 
 // DOM helpers
 const $ = <T extends HTMLElement>(id: string): T => {
@@ -110,6 +112,7 @@ const btnExportProjectEl = $<HTMLButtonElement>('btn-export-project');
 const btnImportProjectEl = $<HTMLButtonElement>('btn-import-project');
 const importProjectFileEl = $<HTMLInputElement>('import-project-file');
 const envSelectEl = $<HTMLSelectElement>('env-select');
+const profileSelectEl = $<HTMLSelectElement>('profile-select');
 const btnManageEnvEl = $<HTMLButtonElement>('btn-manage-env');
 
 const requestTabsBarEl = $<HTMLDivElement>('request-tabs-bar');
@@ -718,6 +721,16 @@ function getActiveEnvMap(): Record<string, string> {
   for (const row of env.variables) {
     if (row.enabled && row.key.trim()) {
       map[row.key.trim()] = row.value;
+    }
+  }
+  if (env.activeProfileId && env.profiles) {
+    const profile = env.profiles.find((p) => p.id === env.activeProfileId);
+    if (profile) {
+      for (const row of profile.variables) {
+        if (row.enabled && row.key.trim()) {
+          map[row.key.trim()] = row.value;
+        }
+      }
     }
   }
   return map;
@@ -1379,6 +1392,27 @@ function renderProjectAndEnvSelectors(): void {
     envSelectEl.appendChild(opt);
   });
 
+  const activeEnv = activeProj.environments.find((e) => e.id === activeProj.activeEnvId);
+  const profiles = activeEnv?.profiles || [];
+  profileSelectEl.innerHTML = '';
+  if (activeEnv && profiles.length > 0) {
+    profileSelectEl.style.display = 'inline-block';
+    const baseOpt = document.createElement('option');
+    baseOpt.value = '';
+    baseOpt.textContent = 'Profile: Base only';
+    baseOpt.selected = !activeEnv.activeProfileId;
+    profileSelectEl.appendChild(baseOpt);
+    profiles.forEach((prof) => {
+      const opt = document.createElement('option');
+      opt.value = prof.id;
+      opt.textContent = `👤 ${prof.name}`;
+      opt.selected = prof.id === activeEnv.activeProfileId;
+      profileSelectEl.appendChild(opt);
+    });
+  } else {
+    profileSelectEl.style.display = 'none';
+  }
+
   const cookiesOn = Boolean(activeProj.useCookies);
   btnCookiesEl.textContent = cookiesOn ? 'Cookies: On' : 'Cookies: Off';
   btnCookiesEl.classList.toggle('btn-cookies-on', cookiesOn);
@@ -1727,6 +1761,11 @@ function applyResponseExtractions(
   const targetEnv = proj.environments.find((e) => e.id === proj.activeEnvId);
   if (!targetEnv) return [];
 
+  const activeProfile =
+    targetEnv.activeProfileId && targetEnv.profiles
+      ? targetEnv.profiles.find((p) => p.id === targetEnv.activeProfileId) || null
+      : null;
+
   const updated: ExtractedItem[] = [];
   for (const rule of rules) {
     const varName = rule.envVar.trim();
@@ -1740,18 +1779,25 @@ function applyResponseExtractions(
         ? JSON.stringify(val)
         : String(val);
 
-    const existing = targetEnv.variables.find((v) => v.key.trim() === varName);
+    const profileMatch = activeProfile?.variables.find((v) => v.key.trim() === varName);
+    const baseMatch = targetEnv.variables.find((v) => v.key.trim() === varName);
+    const targetList =
+      activeProfile && (profileMatch || !baseMatch)
+        ? activeProfile.variables
+        : targetEnv.variables;
+
+    const existing = targetList.find((v) => v.key.trim() === varName);
     if (existing) {
       existing.value = strVal;
       existing.enabled = true;
     } else {
-      const last = targetEnv.variables[targetEnv.variables.length - 1];
+      const last = targetList[targetList.length - 1];
       if (last && !last.key.trim() && !last.value) {
         last.key = varName;
         last.value = strVal;
         last.enabled = true;
       } else {
-        targetEnv.variables.push({ key: varName, value: strVal, enabled: true });
+        targetList.push({ key: varName, value: strVal, enabled: true });
       }
     }
     updated.push({ envVar: varName, jsonPath: rule.jsonPath.trim(), value: strVal });
@@ -3232,6 +3278,61 @@ async function handleSaveRequest(): Promise<void> {
 }
 
 // Environment Manager Modal
+const envProfilePillsEl = $<HTMLDivElement>('env-profile-pills');
+const envProfileHintEl = $<HTMLDivElement>('env-profile-hint');
+const btnAddProfileEl = $<HTMLButtonElement>('btn-add-profile');
+const btnImportProfilesEl = $<HTMLButtonElement>('btn-import-profiles');
+const btnCloneProfileEl = $<HTMLButtonElement>('btn-clone-profile');
+const btnRenameProfileEl = $<HTMLButtonElement>('btn-rename-profile');
+const btnDeleteProfileEl = $<HTMLButtonElement>('btn-delete-profile');
+
+function getEditingEnvVarsList(env: EnvironmentConfig): KeyValueRow[] {
+  if (editingProfileId && env.profiles) {
+    const prof = env.profiles.find((p) => p.id === editingProfileId);
+    if (prof) return prof.variables;
+  }
+  return env.variables;
+}
+
+function renderEnvProfileBar(currentEnv: EnvironmentConfig): void {
+  const profiles = currentEnv.profiles || [];
+  if (editingProfileId && !profiles.some((p) => p.id === editingProfileId)) {
+    editingProfileId = null;
+  }
+
+  envProfilePillsEl.innerHTML = '';
+
+  const basePill = document.createElement('button');
+  basePill.className = `env-profile-pill${!editingProfileId ? ' active' : ''}`;
+  basePill.textContent = 'Shared (Base)';
+  basePill.addEventListener('click', () => {
+    editingProfileId = null;
+    renderEnvModal();
+  });
+  envProfilePillsEl.appendChild(basePill);
+
+  profiles.forEach((prof) => {
+    const pill = document.createElement('button');
+    pill.className = `env-profile-pill${editingProfileId === prof.id ? ' active' : ''}`;
+    pill.textContent = `👤 ${prof.name}`;
+    pill.addEventListener('click', () => {
+      editingProfileId = prof.id;
+      currentEnv.activeProfileId = prof.id;
+      renderEnvModal();
+      renderProjectAndEnvSelectors();
+      refreshAllHighlights();
+      void persistWorkspace();
+    });
+    envProfilePillsEl.appendChild(pill);
+  });
+
+  const isProfile = Boolean(editingProfileId);
+  btnCloneProfileEl.style.display = isProfile ? 'inline-block' : 'none';
+  btnRenameProfileEl.style.display = isProfile ? 'inline-block' : 'none';
+  btnDeleteProfileEl.style.display = isProfile ? 'inline-block' : 'none';
+  envProfileHintEl.style.display = isProfile ? 'block' : 'none';
+}
+
 function renderEnvModal(): void {
   const proj = getActiveProject();
   envModalProjectNameEl.textContent = proj.name;
@@ -3265,10 +3366,12 @@ function renderEnvModal(): void {
   envEditorEmptyEl.style.display = 'none';
   envEditorBodyEl.style.display = 'flex';
   envNameInputEl.value = currentEnv.name;
-  if (currentEnv.variables.length === 0) {
-    currentEnv.variables.push({ key: '', value: '', enabled: true });
+  renderEnvProfileBar(currentEnv);
+  const varsList = getEditingEnvVarsList(currentEnv);
+  if (varsList.length === 0) {
+    varsList.push({ key: '', value: '', enabled: true });
   }
-  renderEnvVarsTable(currentEnv.variables);
+  renderEnvVarsTable(varsList);
 }
 
 function renderEnvVarsTable(variables: KeyValueRow[]): void {
@@ -3356,23 +3459,35 @@ function openEnvModal(focusVarName?: string): void {
   if (!proj.activeEnvId) {
     proj.activeEnvId = editingEnvId;
   }
+  const activeEnvForModal = proj.environments.find((e) => e.id === editingEnvId);
+  editingProfileId = activeEnvForModal?.activeProfileId || null;
 
   let focusIdx = -1;
-  if (focusVarName) {
-    const targetEnv = proj.environments.find((e) => e.id === editingEnvId);
-    if (targetEnv) {
-      focusIdx = targetEnv.variables.findIndex((v) => v.key.trim() === focusVarName);
-      if (focusIdx === -1) {
-        // Remove trailing blank row if present before appending
-        const last = targetEnv.variables[targetEnv.variables.length - 1];
-        if (last && !last.key && !last.value) {
-          last.key = focusVarName;
-          last.enabled = true;
-          focusIdx = targetEnv.variables.length - 1;
-        } else {
-          targetEnv.variables.push({ key: focusVarName, value: '', enabled: true });
-          focusIdx = targetEnv.variables.length - 1;
-        }
+  if (focusVarName && activeEnvForModal) {
+    const activeProf =
+      editingProfileId && activeEnvForModal.profiles
+        ? activeEnvForModal.profiles.find((p) => p.id === editingProfileId) || null
+        : null;
+    const inProfIdx = activeProf
+      ? activeProf.variables.findIndex((v) => v.key.trim() === focusVarName)
+      : -1;
+    const inBaseIdx = activeEnvForModal.variables.findIndex((v) => v.key.trim() === focusVarName);
+
+    if (inProfIdx !== -1) {
+      focusIdx = inProfIdx;
+    } else if (inBaseIdx !== -1) {
+      editingProfileId = null;
+      focusIdx = inBaseIdx;
+    } else {
+      const targetList = activeProf ? activeProf.variables : activeEnvForModal.variables;
+      const last = targetList[targetList.length - 1];
+      if (last && !last.key && !last.value) {
+        last.key = focusVarName;
+        last.enabled = true;
+        focusIdx = targetList.length - 1;
+      } else {
+        targetList.push({ key: focusVarName, value: '', enabled: true });
+        focusIdx = targetList.length - 1;
       }
     }
   }
@@ -3475,6 +3590,16 @@ btnDeleteProjectEl.addEventListener('click', async () => {
 envSelectEl.addEventListener('change', async () => {
   const proj = getActiveProject();
   proj.activeEnvId = envSelectEl.value || null;
+  renderProjectAndEnvSelectors();
+  refreshAllHighlights();
+  await persistWorkspace();
+});
+
+profileSelectEl.addEventListener('change', async () => {
+  const proj = getActiveProject();
+  const env = proj.environments.find((e) => e.id === proj.activeEnvId);
+  if (!env) return;
+  env.activeProfileId = profileSelectEl.value || null;
   refreshAllHighlights();
   await persistWorkspace();
 });
@@ -3482,6 +3607,9 @@ envSelectEl.addEventListener('change', async () => {
 btnManageEnvEl.addEventListener('click', () => openEnvModal());
 $<HTMLButtonElement>('env-modal-close').addEventListener('click', closeEnvModal);
 $<HTMLButtonElement>('env-modal-done').addEventListener('click', closeEnvModal);
+envModalEl.addEventListener('click', (e) => {
+  if (e.target === envModalEl) closeEnvModal();
+});
 
 $<HTMLButtonElement>('btn-add-env').addEventListener('click', async () => {
   const proj = getActiveProject();
@@ -3527,8 +3655,273 @@ $<HTMLButtonElement>('btn-add-env-var').addEventListener('click', () => {
   const proj = getActiveProject();
   const env = proj.environments.find((e) => e.id === editingEnvId);
   if (!env) return;
-  env.variables.push({ key: '', value: '', enabled: true });
+  getEditingEnvVarsList(env).push({ key: '', value: '', enabled: true });
   renderEnvModal();
+});
+
+btnAddProfileEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const env = proj.environments.find((e) => e.id === editingEnvId);
+  if (!env) return;
+  const name = await openPromptModal('New User Profile', '', 'e.g. Admin, Staff, Customer');
+  if (!name) return;
+  if (!env.profiles) env.profiles = [];
+
+  const templateSource =
+    (editingProfileId && env.profiles.find((p) => p.id === editingProfileId)) || env.profiles[0];
+  const starterVars: KeyValueRow[] = templateSource
+    ? templateSource.variables
+        .filter((v) => v.key.trim() !== '')
+        .map((v) => ({ key: v.key, value: '', enabled: true, isSecret: v.isSecret }))
+    : [];
+  if (starterVars.length === 0) {
+    starterVars.push({ key: '', value: '', enabled: true });
+  }
+
+  const newProf: EnvProfile = {
+    id: uid(),
+    name,
+    variables: starterVars,
+  };
+  env.profiles.push(newProf);
+  env.activeProfileId = newProf.id;
+  editingProfileId = newProf.id;
+  renderEnvModal();
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+});
+
+const importProfilesModalEl = $<HTMLDivElement>('import-profiles-modal');
+const importProfilesInputEl = $<HTMLTextAreaElement>('import-profiles-input');
+const importProfilesErrorEl = $<HTMLDivElement>('import-profiles-error');
+
+function splitDelimitedRow(line: string, delimiter: string): string[] {
+  if (delimiter === '\t') {
+    return line.split('\t').map((s) => s.trim());
+  }
+  const out: string[] = [];
+  let curr = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        curr += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      out.push(curr.trim());
+      curr = '';
+    } else {
+      curr += ch;
+    }
+  }
+  out.push(curr.trim());
+  return out;
+}
+
+function parseBulkProfilesText(
+  rawText: string
+): Array<{ name: string; variables: KeyValueRow[] }> {
+  const trimmed = rawText.trim();
+  if (!trimmed) throw new Error('Please paste CSV, Tab-separated rows, or JSON.');
+
+  if (trimmed.startsWith('[')) {
+    let arr: unknown;
+    try {
+      arr = JSON.parse(trimmed);
+    } catch {
+      throw new Error('Invalid JSON array.');
+    }
+    if (!Array.isArray(arr) || arr.length === 0) {
+      throw new Error('JSON must be a non-empty array of objects.');
+    }
+    return arr.map((item, idx) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`Row ${idx + 1} is not an object.`);
+      }
+      const obj = item as Record<string, unknown>;
+      const nameVal = obj.profile ?? obj.profile_name ?? obj.name;
+      const name = String(nameVal || `user${idx + 1}`).trim();
+      const variables: KeyValueRow[] = Object.entries(obj)
+        .filter(([k]) => !['profile', 'profile_name', 'name'].includes(k.toLowerCase()))
+        .map(([k, v]) => ({
+          key: k.trim(),
+          value: v === null || v === undefined ? '' : String(v),
+          enabled: true,
+        }))
+        .filter((r) => r.key !== '');
+      return { name, variables };
+    });
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim() !== '');
+  if (lines.length < 2) {
+    throw new Error('Need at least a header row and 1 data row.');
+  }
+
+  const delimiter = lines[0].includes('\t') ? '\t' : ',';
+  const headers = splitDelimitedRow(lines[0], delimiter);
+  if (headers.length === 0) throw new Error('Missing header columns.');
+
+  const nameColIdx = headers.findIndex((h) =>
+    ['profile', 'profile_name', 'name'].includes(h.toLowerCase())
+  );
+
+  return lines.slice(1).map((line, idx) => {
+    const cells = splitDelimitedRow(line, delimiter);
+    const profName =
+      nameColIdx !== -1 && cells[nameColIdx]
+        ? cells[nameColIdx].trim()
+        : `user${idx + 1}`;
+    const variables: KeyValueRow[] = [];
+    headers.forEach((h, cIdx) => {
+      if (cIdx === nameColIdx) return;
+      const key = h.trim();
+      if (!key) return;
+      variables.push({
+        key,
+        value: cells[cIdx] ?? '',
+        enabled: true,
+      });
+    });
+    return { name: profName, variables };
+  });
+}
+
+function closeImportProfilesModal(): void {
+  importProfilesModalEl.style.display = 'none';
+}
+
+btnImportProfilesEl.addEventListener('click', () => {
+  importProfilesInputEl.value = '';
+  importProfilesErrorEl.style.display = 'none';
+  importProfilesModalEl.style.display = 'flex';
+  importProfilesInputEl.focus();
+});
+
+$<HTMLButtonElement>('import-profiles-close').addEventListener('click', closeImportProfilesModal);
+$<HTMLButtonElement>('import-profiles-cancel').addEventListener('click', closeImportProfilesModal);
+importProfilesModalEl.addEventListener('click', (e) => {
+  if (e.target === importProfilesModalEl) closeImportProfilesModal();
+});
+
+$<HTMLButtonElement>('import-profiles-apply').addEventListener('click', async () => {
+  importProfilesErrorEl.style.display = 'none';
+  try {
+    const proj = getActiveProject();
+    const env = proj.environments.find((e) => e.id === editingEnvId);
+    if (!env) return;
+
+    const entries = parseBulkProfilesText(importProfilesInputEl.value);
+    if (!env.profiles) env.profiles = [];
+
+    let firstAffectedId = '';
+    entries.forEach((entry) => {
+      const existing = env.profiles!.find(
+        (p) => p.name.toLowerCase() === entry.name.toLowerCase()
+      );
+      if (existing) {
+        entry.variables.forEach((v) => {
+          const hit = existing.variables.find((ev) => ev.key.trim() === v.key);
+          if (hit) {
+            hit.value = v.value;
+            hit.enabled = true;
+          } else {
+            existing.variables.push(v);
+          }
+        });
+        if (!firstAffectedId) firstAffectedId = existing.id;
+      } else {
+        const created: EnvProfile = {
+          id: uid(),
+          name: entry.name,
+          variables: entry.variables,
+        };
+        env.profiles!.push(created);
+        if (!firstAffectedId) firstAffectedId = created.id;
+      }
+    });
+
+    if (firstAffectedId) {
+      env.activeProfileId = firstAffectedId;
+      editingProfileId = firstAffectedId;
+    }
+
+    renderEnvModal();
+    renderProjectAndEnvSelectors();
+    refreshAllHighlights();
+    await persistWorkspace();
+    closeImportProfilesModal();
+    showToast(`✓ Imported ${entries.length} user profile${entries.length === 1 ? '' : 's'}.`);
+  } catch (err) {
+    importProfilesErrorEl.style.display = 'block';
+    importProfilesErrorEl.textContent = String(err);
+  }
+});
+
+btnCloneProfileEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const env = proj.environments.find((e) => e.id === editingEnvId);
+  if (!env || !editingProfileId || !env.profiles) return;
+  const prof = env.profiles.find((p) => p.id === editingProfileId);
+  if (!prof) return;
+  const nextName = await openPromptModal('Clone Profile', `${prof.name} (copy)`, 'Profile name...');
+  if (!nextName) return;
+  const cloned: EnvProfile = {
+    id: uid(),
+    name: nextName,
+    variables: structuredClone(prof.variables),
+  };
+  env.profiles.push(cloned);
+  env.activeProfileId = cloned.id;
+  editingProfileId = cloned.id;
+  renderEnvModal();
+  renderProjectAndEnvSelectors();
+  refreshAllHighlights();
+  await persistWorkspace();
+});
+
+btnRenameProfileEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const env = proj.environments.find((e) => e.id === editingEnvId);
+  if (!env || !editingProfileId || !env.profiles) return;
+  const prof = env.profiles.find((p) => p.id === editingProfileId);
+  if (!prof) return;
+  const nextName = await openPromptModal('Rename Profile', prof.name, 'Profile name...');
+  if (!nextName || nextName === prof.name) return;
+  prof.name = nextName;
+  renderEnvModal();
+  renderProjectAndEnvSelectors();
+  await persistWorkspace();
+});
+
+btnDeleteProfileEl.addEventListener('click', async () => {
+  const proj = getActiveProject();
+  const env = proj.environments.find((e) => e.id === editingEnvId);
+  if (!env || !editingProfileId || !env.profiles) return;
+  const prof = env.profiles.find((p) => p.id === editingProfileId);
+  if (!prof) return;
+  const ok = await openConfirmModal(
+    'Delete Profile',
+    `Delete user profile "${prof.name}" from "${env.name}"?`,
+    'Delete Profile'
+  );
+  if (!ok) return;
+  env.profiles = env.profiles.filter((p) => p.id !== prof.id);
+  if (env.activeProfileId === prof.id) {
+    env.activeProfileId = env.profiles[0]?.id || null;
+  }
+  editingProfileId = null;
+  renderEnvModal();
+  renderProjectAndEnvSelectors();
+  refreshAllHighlights();
+  await persistWorkspace();
 });
 
 // Request Event Bindings
@@ -4962,13 +5355,16 @@ window.addEventListener('keydown', (e) => {
     runnerModalEl.style.display !== 'none' ||
     replaceModalEl.style.display !== 'none' ||
     dedupeModalEl.style.display !== 'none' ||
-    unsavedDiffModalEl.style.display !== 'none'
+    unsavedDiffModalEl.style.display !== 'none' ||
+    importProfilesModalEl.style.display !== 'none'
   ) {
     if (e.key === 'Escape' && acState) {
       hideAutocomplete();
       return;
     }
-    if (e.key === 'Escape' && envModalEl.style.display !== 'none') {
+    if (e.key === 'Escape' && importProfilesModalEl.style.display !== 'none') {
+      closeImportProfilesModal();
+    } else if (e.key === 'Escape' && envModalEl.style.display !== 'none') {
       closeEnvModal();
     } else if (e.key === 'Escape' && qeModalEl.style.display !== 'none') {
       closeQuickExtractModal();

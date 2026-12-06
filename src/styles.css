@@ -2508,3 +2508,50 @@ mark.search-mark.current {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.env-profile-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  flex-wrap: wrap;
+}
+
+.env-profile-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.env-profile-pill {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.env-profile-pill:hover {
+  color: var(--text);
+  border-color: var(--border-focus);
+}
+
+.env-profile-pill.active {
+  background: rgba(79, 124, 255, 0.16);
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.env-profile-hint {
+  padding: 5px 12px;
+  font-size: 11.5px;
+  color: var(--cyan);
+  background: rgba(56, 189, 248, 0.08);
+  border-bottom: 1px solid var(--border);
+}

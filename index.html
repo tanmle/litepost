@@ -55,8 +55,9 @@
         <div class="workspace-top-bar">
           <div id="request-tabs-bar" class="request-tabs-bar"></div>
           <div class="workspace-top-tools">
-            <div class="env-bar" data-tip="Active Environment for {{var}}">
+            <div class="env-bar" data-tip="Active Environment & User Profile for {{var}}">
               <select id="env-select" class="select-sm env-select"></select>
+              <select id="profile-select" class="select-sm env-select" style="display:none" data-tip="Active User Profile (overrides Shared Env vars)"></select>
               <button id="btn-manage-env" class="btn-secondary btn-xs" data-tip="Manage Environments & Variables">Env</button>
             </div>
             <button id="btn-toggle-layout" class="btn-ghost btn-xs" data-tip="Toggle Split Layout (Vertical / Horizontal)">⬓</button>
@@ -306,7 +307,7 @@
     </div>
 
     <!-- Prompt Modal (Project name / Save name) -->
-    <div id="prompt-modal" class="modal-backdrop" style="display:none">
+    <div id="prompt-modal" class="modal-backdrop" style="display:none; z-index: 150;">
       <div class="modal-card modal-sm">
         <div class="modal-header">
           <h3 id="prompt-modal-title">Title</h3>
@@ -363,6 +364,18 @@
                 <input id="env-name-input" type="text" class="input-full" placeholder="Environment name" />
                 <button id="btn-delete-env" class="btn-ghost btn-xs text-red">Delete</button>
               </div>
+              <div class="env-profile-bar">
+                <span style="font-size:11.5px; color:var(--text-muted); flex-shrink:0;">Scope:</span>
+                <div id="env-profile-pills" class="env-profile-pills"></div>
+                <button id="btn-add-profile" class="btn-ghost btn-xs" title="Add User Profile (e.g. Admin, Customer)">+ Profile</button>
+                <button id="btn-import-profiles" class="btn-ghost btn-xs" title="Bulk import profiles from CSV / Excel / JSON">Import</button>
+                <button id="btn-clone-profile" class="btn-ghost btn-xs" title="Clone Profile" style="display:none">Clone</button>
+                <button id="btn-rename-profile" class="btn-ghost btn-xs" title="Rename Profile" style="display:none">✎</button>
+                <button id="btn-delete-profile" class="btn-ghost btn-xs text-red" title="Delete Profile" style="display:none">×</button>
+              </div>
+              <div id="env-profile-hint" class="env-profile-hint" style="display:none">
+                Profile variables override Shared variables when this Profile is selected.
+              </div>
               <div class="env-vars-scroll">
                 <div id="env-vars-table" class="kv-table"></div>
                 <button id="btn-add-env-var" class="btn-ghost btn-sm mt-8">+ Add Variable</button>
@@ -373,6 +386,36 @@
         <div class="modal-footer">
           <span class="env-hint">Tip: Reference variables as <code>{{base_url}}</code></span>
           <button id="env-modal-done" class="btn-primary btn-sm">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bulk Import Profiles Modal -->
+    <div id="import-profiles-modal" class="modal-backdrop" style="display:none; z-index: 150;">
+      <div class="modal-card modal-md">
+        <div class="modal-header">
+          <h3>Bulk Import User Profiles</h3>
+          <button id="import-profiles-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body" style="gap: 8px;">
+          <div style="font-size:12px; color:var(--text-muted); line-height:1.45;">
+            Paste <strong>CSV</strong>, <strong>Excel/Sheets (Tab-separated)</strong>, or a <strong>JSON array</strong>. First column (or <code>profile</code> / <code>name</code> column) sets the profile name; remaining columns become variables:
+          </div>
+          <pre style="margin:0; padding:8px 10px; font-size:11px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text-dim); overflow-x:auto;">profile,username,password,client_id,tenant_domain
+user1,u1@mail.com,Pass123,cli_1,acme.app
+user2,u2@mail.com,Pass456,cli_2,beta.app</pre>
+          <textarea
+            id="import-profiles-input"
+            class="code-editor curl-textarea"
+            rows="9"
+            placeholder="Paste CSV, Tab-separated rows from Excel, or JSON array here..."
+            spellcheck="false"
+          ></textarea>
+          <div id="import-profiles-error" class="res-error" style="display:none"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="import-profiles-cancel" class="btn-ghost btn-sm">Cancel</button>
+          <button id="import-profiles-apply" class="btn-primary btn-sm">Import Profiles</button>
         </div>
       </div>
     </div>
@@ -520,7 +563,7 @@
           </div>
           <textarea
             id="postman-json-input"
-            class="code-input"
+            class="code-editor curl-textarea"
             rows="11"
             placeholder="Paste .postman_collection.json or .postman_environment.json content here..."
             spellcheck="false"

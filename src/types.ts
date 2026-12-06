@@ -68,10 +68,18 @@ export interface HttpResponsePayload {
   is_json: boolean;
 }
 
+export interface EnvProfile {
+  id: string;
+  name: string;
+  variables: KeyValueRow[];
+}
+
 export interface EnvironmentConfig {
   id: string;
   name: string;
   variables: KeyValueRow[];
+  profiles?: EnvProfile[];
+  activeProfileId?: string | null;
 }
 
 export interface RunFlow {
