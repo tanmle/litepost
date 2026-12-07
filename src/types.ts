@@ -39,6 +39,25 @@ export interface RequestDependency {
   onlyIfMissing?: boolean;
 }
 
+export interface ScriptLogEntry {
+  level: 'log' | 'warn' | 'error';
+  message: string;
+}
+
+export interface ScriptTestResult {
+  name: string;
+  passed: boolean;
+  error?: string;
+}
+
+export interface ScriptRunResult {
+  skipped: boolean;
+  logs: ScriptLogEntry[];
+  tests: ScriptTestResult[];
+  updatedVars: { key: string; value: string }[];
+  error?: string;
+}
+
 export interface RequestDraft {
   id: string;
   name: string;
@@ -50,6 +69,8 @@ export interface RequestDraft {
   auth: AuthConfig;
   body: BodyConfig;
   extracts?: ExtractRule[];
+  preRequestScript?: string;
+  postResponseScript?: string;
   dependsOn?: RequestDependency[];
   retryDepsOn401?: boolean;
   timeout_ms: number;

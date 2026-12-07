@@ -2555,3 +2555,145 @@ mark.search-mark.current {
   background: rgba(56, 189, 248, 0.08);
   border-bottom: 1px solid var(--border);
 }
+
+/* Scripts tab & Tests/Console response tab */
+.script-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.script-snippets {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.script-snippets-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.script-editor-wrap {
+  flex: 1;
+  min-height: 170px;
+}
+
+.script-editor {
+  min-height: 170px;
+}
+
+.js-kw {
+  color: #c084fc;
+}
+
+.js-builtin {
+  color: #38bdf8;
+}
+
+.res-tests-list,
+.res-console-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.res-test-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  font-size: 12px;
+}
+
+.res-test-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.res-test-badge.pass {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+
+.res-test-badge.fail {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.res-test-error {
+  margin-top: 3px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #f87171;
+}
+
+.res-console-row {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border-left: 3px solid var(--border);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.res-console-row.warn {
+  border-left-color: #facc15;
+  color: #fde047;
+}
+
+.res-console-row.error {
+  border-left-color: #ef4444;
+  color: #fca5a5;
+}
+
+/* Request Sent debug tab */
+.res-req-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.res-req-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  flex-wrap: wrap;
+}
+
+.res-req-url {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+  color: var(--text);
+}
+
+.res-req-section-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}

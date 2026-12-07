@@ -218,6 +218,37 @@ function parsePostmanBody(
   return { type: 'none' };
 }
 
+function parsePostmanEvents(rawEvents: unknown): {
+  preRequestScript?: string;
+  postResponseScript?: string;
+} {
+  if (!Array.isArray(rawEvents)) return {};
+  const preParts: string[] = [];
+  const testParts: string[] = [];
+
+  for (const ev of rawEvents) {
+    if (!ev || typeof ev !== 'object') continue;
+    const listen = String(ev.listen || '').toLowerCase();
+    const exec = ev.script?.exec;
+    const code = Array.isArray(exec)
+      ? exec.map((line: unknown) => String(line ?? '')).join('\n')
+      : typeof exec === 'string'
+        ? exec
+        : '';
+    if (!code.trim()) continue;
+    if (listen === 'prerequest') {
+      preParts.push(code);
+    } else if (listen === 'test') {
+      testParts.push(code);
+    }
+  }
+
+  return {
+    preRequestScript: preParts.length > 0 ? preParts.join('\n') : undefined,
+    postResponseScript: testParts.length > 0 ? testParts.join('\n') : undefined,
+  };
+}
+
 function parsePostmanVariables(vars: unknown): KeyValueRow[] {
   if (!Array.isArray(vars)) return [];
   return vars
@@ -324,6 +355,7 @@ export function parsePostmanJson(
       }
 
       const body = parsePostmanBody(req.body, headers, createId);
+      const { preRequestScript, postResponseScript } = parsePostmanEvents(entry.event);
       const draft: RequestDraft = {
         id: createId(),
         name: String(entry.name || url || 'Untitled Request').trim(),
@@ -334,6 +366,8 @@ export function parsePostmanJson(
         headers,
         auth: reqAuth.auth,
         body,
+        preRequestScript,
+        postResponseScript,
         timeout_ms: 30000,
         updatedAt: Date.now(),
       };

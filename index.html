@@ -126,6 +126,7 @@
               <button class="pane-tab" data-req-tab="auth">Auth <span id="auth-indicator" class="tab-dot" style="display:none"></span></button>
               <button class="pane-tab" data-req-tab="extract">Extract <span id="extract-count" class="tab-pill"></span></button>
               <button class="pane-tab" data-req-tab="depends">Depends <span id="depends-count" class="tab-pill"></span></button>
+              <button class="pane-tab" data-req-tab="scripts">Scripts <span id="scripts-indicator" class="tab-dot" style="display:none"></span></button>
             </div>
 
             <div class="pane-content">
@@ -217,6 +218,29 @@
                   <span>Re-run dependencies and retry once if this request returns <code>401 Unauthorized</code></span>
                 </label>
               </div>
+
+              <div id="tab-scripts" class="tab-panel">
+                <div class="script-toolbar">
+                  <div class="view-toggle">
+                    <button id="btn-script-post" class="btn-toggle active" type="button">Post-response <span id="post-script-dot" class="tab-dot" style="display:none"></span></button>
+                    <button id="btn-script-pre" class="btn-toggle" type="button">Pre-request <span id="pre-script-dot" class="tab-dot" style="display:none"></span></button>
+                  </div>
+                  <div class="script-snippets">
+                    <span class="script-snippets-label">Snippets:</span>
+                    <button class="btn-ghost btn-xs script-snippet-btn" data-snippet="env-set" type="button">+ env.set</button>
+                    <button class="btn-ghost btn-xs script-snippet-btn" data-snippet="json-mutate" type="button">+ Modify JSON</button>
+                    <button class="btn-ghost btn-xs script-snippet-btn" data-snippet="skip-if" type="button">+ Skip if</button>
+                    <button class="btn-ghost btn-xs script-snippet-btn" data-snippet="test-200" type="button">+ Test 200</button>
+                  </div>
+                </div>
+                <div class="extract-hint">
+                  Supports Postman <code>pm.*</code> or shorthand: <code>env.get('k')</code>, <code>env.set('k', v)</code>, <code>res.json()</code>, <code>skip()</code>, <code>test(name, fn)</code>.
+                </div>
+                <div class="json-editor-wrap script-editor-wrap">
+                  <pre id="script-highlight" class="code-highlight" aria-hidden="true"></pre>
+                  <textarea id="script-editor" class="code-editor script-editor" spellcheck="false" placeholder="// JavaScript (pm.* or env/res/skip helpers)..."></textarea>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -227,6 +251,8 @@
                 <button class="pane-tab active" data-res-tab="body">Response Body</button>
                 <button class="pane-tab" data-res-tab="headers">Response Headers <span id="res-headers-count" class="tab-pill"></span></button>
                 <button class="pane-tab" data-res-tab="extracted">Extracted <span id="res-extracted-count" class="tab-pill"></span></button>
+                <button class="pane-tab" data-res-tab="scripts">Tests & Console <span id="res-scripts-count" class="tab-pill"></span></button>
+                <button class="pane-tab" data-res-tab="request">Request Sent</button>
               </div>
               <div id="res-meta" class="res-meta" style="display:none">
                 <span id="res-deps-badge" class="extracted-badge" style="display:none"></span>
@@ -299,6 +325,37 @@
                   </thead>
                   <tbody id="res-extracted-tbody"></tbody>
                 </table>
+              </div>
+
+              <div id="res-tab-scripts" class="res-tab-panel" style="display:none">
+                <div id="res-scripts-empty" class="empty-hint" style="display:none">
+                  No script tests or console output for this response.
+                </div>
+                <div id="res-tests-list" class="res-tests-list"></div>
+                <div id="res-console-list" class="res-console-list"></div>
+              </div>
+
+              <div id="res-tab-request" class="res-tab-panel" style="display:none">
+                <div id="res-req-empty" class="empty-hint" style="display:none">
+                  Send this request to inspect the resolved URL, headers, and body.
+                </div>
+                <div id="res-req-detail" class="res-req-detail" style="display:none">
+                  <div class="res-req-summary">
+                    <span id="res-req-method" class="method-badge">GET</span>
+                    <code id="res-req-url" class="res-req-url"></code>
+                    <button id="btn-copy-sent-url" class="btn-ghost btn-xs" type="button">Copy URL</button>
+                    <button id="btn-copy-sent-body" class="btn-ghost btn-xs" type="button">Copy Body</button>
+                  </div>
+                  <div class="res-req-section-title">Headers</div>
+                  <table class="res-headers-table">
+                    <thead>
+                      <tr><th>Header</th><th>Value</th></tr>
+                    </thead>
+                    <tbody id="res-req-headers-tbody"></tbody>
+                  </table>
+                  <div class="res-req-section-title">Body <span id="res-req-body-type" class="tab-pill"></span></div>
+                  <pre id="res-req-body-output" class="res-code"></pre>
+                </div>
               </div>
             </div>
           </div>

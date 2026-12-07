@@ -9,6 +9,7 @@ import {
 } from './curl';
 import { parseOpenApiSpec } from './openapi';
 import { parsePostmanJson } from './postman';
+import { runRequestScript, type ScriptEnvAdapter } from './scripts';
 import type {
   AuthConfig,
   BodyConfig,
@@ -23,6 +24,8 @@ import type {
   RequestDependency,
   RequestDraft,
   RunFlow,
+  ScriptLogEntry,
+  ScriptTestResult,
   WorkspaceData,
 } from './types';
 
@@ -68,12 +71,24 @@ interface ExtractedItem {
   value: string;
 }
 
+interface SentRequestDetail {
+  method: HttpMethod;
+  url: string;
+  headers: KeyValueRow[];
+  bodyType: string;
+  bodyText: string;
+}
+
 interface OpenTab {
   tabId: string;
   draft: RequestDraft;
   response: HttpResponsePayload | null;
   error: string | null;
   extractedVars: ExtractedItem[];
+  scriptLogs?: ScriptLogEntry[];
+  scriptTests?: ScriptTestResult[];
+  scriptSkipped?: boolean;
+  sentRequest?: SentRequestDetail;
   depsSummary?: string;
   isSending: boolean;
 }
@@ -91,8 +106,9 @@ const tabsByProject: Record<string, ProjectTabStore> = {};
 let currentDraft: RequestDraft = createEmptyDraft();
 let lastResponse: HttpResponsePayload | null = null;
 let sidebarTab: 'saved' | 'flows' | 'history' = 'saved';
-let activeReqTab: 'params' | 'headers' | 'body' | 'auth' | 'extract' | 'depends' = 'params';
-let activeResTab: 'body' | 'headers' | 'extracted' = 'body';
+let activeReqTab: 'params' | 'headers' | 'body' | 'auth' | 'extract' | 'depends' | 'scripts' = 'params';
+let activeResTab: 'body' | 'headers' | 'extracted' | 'scripts' | 'request' = 'body';
+let activeScriptPhase: 'post' | 'pre' = 'post';
 let resViewMode: 'pretty' | 'raw' = 'pretty';
 let editingEnvId: string | null = null;
 let editingProfileId: string | null = null;
@@ -176,12 +192,34 @@ const resTimeEl = $<HTMLSpanElement>('res-time');
 const resSizeEl = $<HTMLSpanElement>('res-size');
 const resHeadersCountEl = $<HTMLSpanElement>('res-headers-count');
 const resExtractedCountEl = $<HTMLSpanElement>('res-extracted-count');
+const resScriptsCountEl = $<HTMLSpanElement>('res-scripts-count');
 const resEmptyEl = $<HTMLDivElement>('res-empty');
 const resLoadingEl = $<HTMLDivElement>('res-loading');
 const resErrorEl = $<HTMLDivElement>('res-error');
 const resTabBodyEl = $<HTMLDivElement>('res-tab-body');
 const resTabHeadersEl = $<HTMLDivElement>('res-tab-headers');
 const resTabExtractedEl = $<HTMLDivElement>('res-tab-extracted');
+const resTabScriptsEl = $<HTMLDivElement>('res-tab-scripts');
+const resScriptsEmptyEl = $<HTMLDivElement>('res-scripts-empty');
+const resTestsListEl = $<HTMLDivElement>('res-tests-list');
+const resConsoleListEl = $<HTMLDivElement>('res-console-list');
+const resTabRequestEl = $<HTMLDivElement>('res-tab-request');
+const resReqEmptyEl = $<HTMLDivElement>('res-req-empty');
+const resReqDetailEl = $<HTMLDivElement>('res-req-detail');
+const resReqMethodEl = $<HTMLSpanElement>('res-req-method');
+const resReqUrlEl = $<HTMLElement>('res-req-url');
+const resReqHeadersTbodyEl = $<HTMLTableSectionElement>('res-req-headers-tbody');
+const resReqBodyTypeEl = $<HTMLSpanElement>('res-req-body-type');
+const resReqBodyOutputEl = $<HTMLPreElement>('res-req-body-output');
+const btnCopySentUrlEl = $<HTMLButtonElement>('btn-copy-sent-url');
+const btnCopySentBodyEl = $<HTMLButtonElement>('btn-copy-sent-body');
+const scriptsIndicatorEl = $<HTMLSpanElement>('scripts-indicator');
+const btnScriptPostEl = $<HTMLButtonElement>('btn-script-post');
+const btnScriptPreEl = $<HTMLButtonElement>('btn-script-pre');
+const postScriptDotEl = $<HTMLSpanElement>('post-script-dot');
+const preScriptDotEl = $<HTMLSpanElement>('pre-script-dot');
+const scriptHighlightEl = $<HTMLPreElement>('script-highlight');
+const scriptEditorEl = $<HTMLTextAreaElement>('script-editor');
 const resExtractedEmptyEl = $<HTMLDivElement>('res-extracted-empty');
 const resExtractedTableEl = $<HTMLTableElement>('res-extracted-table');
 const resExtractedTbodyEl = $<HTMLTableSectionElement>('res-extracted-tbody');
@@ -321,6 +359,8 @@ function normalizeDraftForCompare(d: RequestDraft) {
     auth: d.auth,
     body: d.body,
     extracts: (d.extracts || []).filter((r) => r.envVar.trim() || r.jsonPath.trim()),
+    preRequestScript: (d.preRequestScript || '').trim(),
+    postResponseScript: (d.postResponseScript || '').trim(),
     dependsOn: d.dependsOn || [],
     retryDepsOn401: Boolean(d.retryDepsOn401),
     timeout_ms: d.timeout_ms || 30_000,
@@ -364,6 +404,8 @@ function buildDraftDiffDetails(
   pushIfChanged('Auth', b.auth, a.auth);
   pushIfChanged('Body', b.body, a.body);
   pushIfChanged('Extract', b.extracts, a.extracts);
+  pushIfChanged('Pre-request Script', b.preRequestScript, a.preRequestScript);
+  pushIfChanged('Post-response Script', b.postResponseScript, a.postResponseScript);
   pushIfChanged(
     'Depends',
     { dependsOn: b.dependsOn, retryDepsOn401: b.retryDepsOn401 },
@@ -1291,6 +1333,34 @@ function highlightJson(jsonText: string): string {
   return highlightEnvVarsInHtml(jsonColored);
 }
 
+function highlightJs(code: string): string {
+  const escaped = escapeHtml(code);
+  return escaped.replace(
+    /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|&quot;(?:\\.|[^\\&])*&quot;|&#39;(?:\\.|[^\\&])*&#39;|`(?:\\.|[^\\`])*`|\b(?:const|let|var|if|else|for|while|return|function|try|catch|throw|new|typeof|true|false|null|undefined|async|await)\b|\b(?:pm|env|res|skip|test|expect|console|JSON|Math|Number|String|Array|Object|Error)\b|-?\b\d+(?:\.\d+)?\b)/g,
+    (match) => {
+      if (match.startsWith('//') || match.startsWith('/*')) {
+        return `<span class="json-comment">${match}</span>`;
+      }
+      if (match.startsWith('&quot;') || match.startsWith('&#39;') || match.startsWith('`')) {
+        return `<span class="json-str">${match}</span>`;
+      }
+      if (/^(true|false)$/.test(match)) {
+        return `<span class="json-bool">${match}</span>`;
+      }
+      if (/^(null|undefined)$/.test(match)) {
+        return `<span class="json-null">${match}</span>`;
+      }
+      if (/^-?\d/.test(match)) {
+        return `<span class="json-num">${match}</span>`;
+      }
+      if (/^(pm|env|res|skip|test|expect|console|JSON|Math|Number|String|Array|Object|Error)$/.test(match)) {
+        return `<span class="js-builtin">${match}</span>`;
+      }
+      return `<span class="js-kw">${match}</span>`;
+    }
+  );
+}
+
 async function persistWorkspace(): Promise<void> {
   try {
     if (workspace.projects.length > 0) {
@@ -1811,6 +1881,119 @@ function applyResponseExtractions(
   return updated;
 }
 
+function createScriptEnvAdapter(): {
+  adapter: ScriptEnvAdapter;
+  flush: () => void;
+} {
+  const proj = getActiveProject();
+  if (proj.environments.length === 0) {
+    const defEnv: EnvironmentConfig = {
+      id: uid(),
+      name: 'Local',
+      variables: [],
+    };
+    proj.environments.push(defEnv);
+    proj.activeEnvId = defEnv.id;
+  } else if (!proj.activeEnvId) {
+    proj.activeEnvId = proj.environments[0].id;
+  }
+
+  const targetEnv = proj.environments.find((e) => e.id === proj.activeEnvId)!;
+  const activeProfile =
+    targetEnv.activeProfileId && targetEnv.profiles
+      ? targetEnv.profiles.find((p) => p.id === targetEnv.activeProfileId) || null
+      : null;
+
+  let dirty = false;
+
+  const adapter: ScriptEnvAdapter = {
+    getVar(key: string): string | undefined {
+      const k = key.trim();
+      if (!k) return undefined;
+      if (activeProfile) {
+        const pRow = activeProfile.variables.find((v) => v.enabled && v.key.trim() === k);
+        if (pRow) return pRow.value;
+      }
+      const bRow = targetEnv.variables.find((v) => v.enabled && v.key.trim() === k);
+      return bRow ? bRow.value : undefined;
+    },
+    setVar(key: string, value: string): void {
+      const k = key.trim();
+      if (!k) return;
+      const profileMatch = activeProfile?.variables.find((v) => v.key.trim() === k);
+      const baseMatch = targetEnv.variables.find((v) => v.key.trim() === k);
+      const targetList =
+        activeProfile && (profileMatch || !baseMatch)
+          ? activeProfile.variables
+          : targetEnv.variables;
+
+      const existing = targetList.find((v) => v.key.trim() === k);
+      if (existing) {
+        existing.value = value;
+        existing.enabled = true;
+      } else {
+        const last = targetList[targetList.length - 1];
+        if (last && !last.key.trim() && !last.value) {
+          last.key = k;
+          last.value = value;
+          last.enabled = true;
+        } else {
+          targetList.push({ key: k, value, enabled: true });
+        }
+      }
+      dirty = true;
+    },
+    unsetVar(key: string): void {
+      const k = key.trim();
+      if (!k) return;
+      if (activeProfile) {
+        const idx = activeProfile.variables.findIndex((v) => v.key.trim() === k);
+        if (idx !== -1) {
+          activeProfile.variables.splice(idx, 1);
+          dirty = true;
+        }
+      }
+      const idx = targetEnv.variables.findIndex((v) => v.key.trim() === k);
+      if (idx !== -1) {
+        targetEnv.variables.splice(idx, 1);
+        dirty = true;
+      }
+    },
+  };
+
+  return {
+    adapter,
+    flush() {
+      if (dirty) {
+        dirty = false;
+        renderProjectAndEnvSelectors();
+        refreshAllHighlights();
+        void persistWorkspace();
+      }
+    },
+  };
+}
+
+function syncScriptHighlight(): void {
+  const raw = scriptEditorEl.value;
+  const padded = raw.endsWith('\n') ? `${raw} ` : raw;
+  scriptHighlightEl.innerHTML = highlightJs(padded);
+  scriptHighlightEl.style.display = 'block';
+  scriptEditorEl.classList.add('is-highlighted');
+  scriptHighlightEl.scrollTop = scriptEditorEl.scrollTop;
+  scriptHighlightEl.scrollLeft = scriptEditorEl.scrollLeft;
+}
+
+function renderScriptsSection(): void {
+  btnScriptPostEl.classList.toggle('active', activeScriptPhase === 'post');
+  btnScriptPreEl.classList.toggle('active', activeScriptPhase === 'pre');
+  scriptEditorEl.value =
+    activeScriptPhase === 'post'
+      ? currentDraft.postResponseScript || ''
+      : currentDraft.preRequestScript || '';
+  syncScriptHighlight();
+}
+
 function updateIndicators(): void {
   const pCount = currentDraft.params.filter((p) => p.enabled && p.key.trim()).length;
   const hCount = currentDraft.headers.filter((h) => h.enabled && h.key.trim()).length;
@@ -1824,6 +2007,11 @@ function updateIndicators(): void {
   dependsCountEl.textContent = dCount > 0 ? `(${dCount})` : '';
   bodyIndicatorEl.style.display = currentDraft.body.type !== 'none' ? 'inline-block' : 'none';
   authIndicatorEl.style.display = currentDraft.auth.type !== 'none' ? 'inline-block' : 'none';
+  const hasPre = Boolean((currentDraft.preRequestScript || '').trim());
+  const hasPost = Boolean((currentDraft.postResponseScript || '').trim());
+  scriptsIndicatorEl.style.display = hasPre || hasPost ? 'inline-block' : 'none';
+  preScriptDotEl.style.display = hasPre ? 'inline-block' : 'none';
+  postScriptDotEl.style.display = hasPost ? 'inline-block' : 'none';
   if (workspace.projects.length > 0) {
     renderRequestTabs();
     scheduleWorkspacePersist();
@@ -2034,6 +2222,7 @@ function loadDraftIntoUi(draft: RequestDraft): void {
   renderAuthSection();
   renderExtractTable(currentDraft.extracts);
   renderDependsSection();
+  renderScriptsSection();
   renderSidebar();
 }
 
@@ -2889,6 +3078,8 @@ function renderResponse(): void {
     resTabBodyEl.style.display = 'none';
     resTabHeadersEl.style.display = 'none';
     resTabExtractedEl.style.display = 'none';
+    resTabScriptsEl.style.display = 'none';
+    resTabRequestEl.style.display = 'none';
     resLoadingEl.style.display = 'flex';
     return;
   }
@@ -2898,8 +3089,36 @@ function renderResponse(): void {
     resTabBodyEl.style.display = 'none';
     resTabHeadersEl.style.display = 'none';
     resTabExtractedEl.style.display = 'none';
-    resErrorEl.style.display = 'block';
-    resErrorEl.textContent = tab.error;
+    resTabScriptsEl.style.display = 'none';
+    if (activeResTab === 'request' && tab.sentRequest) {
+      resErrorEl.style.display = 'none';
+      resTabRequestEl.style.display = 'flex';
+      renderSentRequestDetail(tab.sentRequest);
+    } else {
+      resTabRequestEl.style.display = 'none';
+      resErrorEl.style.display = 'block';
+      resErrorEl.textContent = tab.error;
+    }
+    return;
+  }
+
+  if (!lastResponse && tab.scriptSkipped) {
+    resMetaEl.style.display = 'flex';
+    resDepsBadgeEl.style.display = 'none';
+    resExtractedEl.style.display = 'none';
+    resStatusEl.textContent = 'SKIPPED';
+    resStatusEl.className = 'status-badge status-3xx';
+    resTimeEl.textContent = '0 ms';
+    resSizeEl.textContent = '0 B';
+    resHeadersCountEl.textContent = '';
+    resExtractedCountEl.textContent = '';
+    resTabBodyEl.style.display = 'none';
+    resTabHeadersEl.style.display = 'none';
+    resTabExtractedEl.style.display = 'none';
+    resTabRequestEl.style.display = activeResTab === 'request' ? 'flex' : 'none';
+    resTabScriptsEl.style.display = activeResTab === 'request' ? 'none' : 'flex';
+    renderScriptResults(tab);
+    renderSentRequestDetail(tab.sentRequest);
     return;
   }
 
@@ -2908,6 +3127,8 @@ function renderResponse(): void {
     resTabBodyEl.style.display = 'none';
     resTabHeadersEl.style.display = 'none';
     resTabExtractedEl.style.display = 'none';
+    resTabScriptsEl.style.display = 'none';
+    resTabRequestEl.style.display = 'none';
     resEmptyEl.style.display = 'flex';
     return;
   }
@@ -2948,6 +3169,10 @@ function renderResponse(): void {
   resTabBodyEl.style.display = activeResTab === 'body' ? 'flex' : 'none';
   resTabHeadersEl.style.display = activeResTab === 'headers' ? 'flex' : 'none';
   resTabExtractedEl.style.display = activeResTab === 'extracted' ? 'flex' : 'none';
+  resTabScriptsEl.style.display = activeResTab === 'scripts' ? 'flex' : 'none';
+  resTabRequestEl.style.display = activeResTab === 'request' ? 'flex' : 'none';
+  renderScriptResults(tab);
+  renderSentRequestDetail(tab.sentRequest);
 
   resExtractedTbodyEl.innerHTML = '';
   if (tab.extractedVars.length === 0) {
@@ -3017,6 +3242,153 @@ function renderResponse(): void {
     tr.append(tdKey, tdVal);
     resHeadersTbodyEl.appendChild(tr);
   });
+}
+
+function renderScriptResults(tab: OpenTab): void {
+  const tests = tab.scriptTests || [];
+  const logs = tab.scriptLogs || [];
+  const totalCount = tests.length + logs.length;
+  const failedCount = tests.filter((t) => !t.passed).length;
+
+  resScriptsCountEl.textContent =
+    tests.length > 0
+      ? failedCount > 0
+        ? `(${tests.length - failedCount}/${tests.length})`
+        : `(${tests.length} ✓)`
+      : logs.length > 0
+        ? `(${logs.length})`
+        : '';
+
+  resTestsListEl.innerHTML = '';
+  resConsoleListEl.innerHTML = '';
+
+  if (totalCount === 0) {
+    resScriptsEmptyEl.style.display = 'block';
+    return;
+  }
+  resScriptsEmptyEl.style.display = 'none';
+
+  tests.forEach((t) => {
+    const row = document.createElement('div');
+    row.className = 'res-test-row';
+    const badge = document.createElement('span');
+    badge.className = `res-test-badge ${t.passed ? 'pass' : 'fail'}`;
+    badge.textContent = t.passed ? 'PASS' : 'FAIL';
+    const info = document.createElement('div');
+    const nameEl = document.createElement('div');
+    nameEl.textContent = t.name;
+    info.appendChild(nameEl);
+    if (!t.passed && t.error) {
+      const errEl = document.createElement('div');
+      errEl.className = 'res-test-error';
+      errEl.textContent = t.error;
+      info.appendChild(errEl);
+    }
+    row.append(badge, info);
+    resTestsListEl.appendChild(row);
+  });
+
+  logs.forEach((l) => {
+    const row = document.createElement('div');
+    row.className = `res-console-row ${l.level}`;
+    row.textContent = l.message;
+    resConsoleListEl.appendChild(row);
+  });
+}
+
+function buildSentRequestDetail(payload: ReturnType<typeof buildResolvedPayload>): SentRequestDetail {
+  const enabledParams = (payload.params || []).filter((p) => p.enabled && p.key.trim());
+  const qs = enabledParams
+    .map((p) => `${encodeURIComponent(p.key)}=${encodeURIComponent(p.value)}`)
+    .join('&');
+  const fullUrl = qs
+    ? `${payload.url}${payload.url.includes('?') ? '&' : '?'}${qs}`
+    : payload.url;
+
+  const headers: KeyValueRow[] = (payload.headers || []).filter((h) => h.enabled && h.key.trim());
+  if (payload.auth.type === 'bearer' && !headers.some((h) => h.key.toLowerCase() === 'authorization')) {
+    headers.push({ key: 'Authorization', value: `Bearer ${payload.auth.token}`, enabled: true });
+  } else if (payload.auth.type === 'basic' && !headers.some((h) => h.key.toLowerCase() === 'authorization')) {
+    const encoded = btoa(`${payload.auth.username}:${payload.auth.password}`);
+    headers.push({ key: 'Authorization', value: `Basic ${encoded}`, enabled: true });
+  }
+
+  const b = payload.body as Record<string, any>;
+  const bodyType = String(b.type || 'none');
+  let bodyText = '';
+  if (bodyType === 'json') {
+    const raw = String(b.content || '');
+    try {
+      bodyText = JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+      bodyText = raw;
+    }
+  } else if (bodyType === 'raw') {
+    bodyText = String(b.content || '');
+  } else if (bodyType === 'urlencoded') {
+    bodyText = (b.fields || [])
+      .filter((f: KeyValueRow) => f.enabled && f.key.trim())
+      .map((f: KeyValueRow) => `${f.key}=${f.value}`)
+      .join('&');
+  } else if (bodyType === 'multipart') {
+    bodyText = (b.fields || [])
+      .filter((f: any) => f.enabled && String(f.key || '').trim())
+      .map((f: any) =>
+        f.field_type === 'file' ? `${f.key}=<file: ${f.file_name || ''}>` : `${f.key}=${f.value}`
+      )
+      .join('\n');
+  }
+
+  return {
+    method: payload.method,
+    url: fullUrl,
+    headers,
+    bodyType,
+    bodyText,
+  };
+}
+
+function renderSentRequestDetail(detail?: SentRequestDetail): void {
+  if (!detail) {
+    resReqEmptyEl.style.display = 'block';
+    resReqDetailEl.style.display = 'none';
+    return;
+  }
+  resReqEmptyEl.style.display = 'none';
+  resReqDetailEl.style.display = 'flex';
+  resReqMethodEl.textContent = detail.method;
+  resReqMethodEl.className = `method-badge method-${detail.method}`;
+  resReqUrlEl.textContent = detail.url;
+
+  resReqHeadersTbodyEl.innerHTML = '';
+  if (detail.headers.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 2;
+    td.textContent = '(none)';
+    td.style.color = 'var(--text-muted)';
+    tr.appendChild(td);
+    resReqHeadersTbodyEl.appendChild(tr);
+  } else {
+    detail.headers.forEach((h) => {
+      const tr = document.createElement('tr');
+      const tdK = document.createElement('td');
+      tdK.textContent = h.key;
+      const tdV = document.createElement('td');
+      tdV.textContent = h.value;
+      tr.append(tdK, tdV);
+      resReqHeadersTbodyEl.appendChild(tr);
+    });
+  }
+
+  resReqBodyTypeEl.textContent = detail.bodyType;
+  if (!detail.bodyText) {
+    resReqBodyOutputEl.textContent = '(empty body)';
+  } else if (detail.bodyType === 'json') {
+    resReqBodyOutputEl.innerHTML = highlightJson(detail.bodyText);
+  } else {
+    resReqBodyOutputEl.textContent = detail.bodyText;
+  }
 }
 
 function collectCurrentDraft(): RequestDraft {
@@ -3140,11 +3512,36 @@ async function resolveAndRunDependencies(
       const depHistory: RequestDraft = { ...structuredClone(depDraft), id: uid() };
       proj.history = [depHistory, ...proj.history].slice(0, 50);
 
+      const depEnv = createScriptEnvAdapter();
+      const depPre = depDraft.preRequestScript
+        ? runRequestScript(depDraft.preRequestScript, 'prerequest', depEnv.adapter)
+        : null;
+      depEnv.flush();
+      if (depPre?.error) {
+        visiting.delete(depDraft.id);
+        throw new Error(`Dependency "${depName}" pre-request script failed: ${depPre.error}`);
+      }
+      if (depPre?.skipped) {
+        visitedInRun.add(depDraft.id);
+        visiting.delete(depDraft.id);
+        summaryParts.push(`${depName} (skipped)`);
+        continue;
+      }
+
       const depPayload = buildResolvedPayload(depDraft);
       const depRes = await invoke<HttpResponsePayload>('send_http_request', { payload: depPayload });
       depHistory.lastStatus = depRes.status;
       depHistory.lastDurationMs = depRes.duration_ms;
       applyResponseExtractions(depDraft, depRes);
+      if (depDraft.postResponseScript) {
+        const depPostEnv = createScriptEnvAdapter();
+        const depPost = runRequestScript(depDraft.postResponseScript, 'test', depPostEnv.adapter, depRes);
+        depPostEnv.flush();
+        if (depPost.error) {
+          visiting.delete(depDraft.id);
+          throw new Error(`Dependency "${depName}" post-response script failed: ${depPost.error}`);
+        }
+      }
 
       if (depRes.status >= 400) {
         visiting.delete(depDraft.id);
@@ -3180,12 +3577,34 @@ async function handleSendRequest(): Promise<void> {
 
   sendingTab.isSending = true;
   sendingTab.error = null;
+  sendingTab.scriptLogs = [];
+  sendingTab.scriptTests = [];
+  sendingTab.scriptSkipped = false;
   sendingTab.depsSummary = undefined;
   renderResponse();
 
   const proj = getActiveProject();
 
   try {
+    const preEnv = createScriptEnvAdapter();
+    const preResult = draft.preRequestScript
+      ? runRequestScript(draft.preRequestScript, 'prerequest', preEnv.adapter)
+      : null;
+    preEnv.flush();
+    if (preResult) {
+      sendingTab.scriptLogs = [...preResult.logs];
+      sendingTab.scriptTests = [...preResult.tests];
+      if (preResult.skipped) {
+        sendingTab.response = null;
+        sendingTab.scriptSkipped = true;
+        sendingTab.extractedVars = [];
+        return;
+      }
+      if (preResult.error) {
+        throw new Error(`Pre-request script error: ${preResult.error}`);
+      }
+    }
+
     let depParts: string[] = [];
     if ((draft.dependsOn || []).length > 0) {
       depParts = await resolveAndRunDependencies(draft, proj, {
@@ -3202,6 +3621,7 @@ async function handleSendRequest(): Promise<void> {
     void persistWorkspace();
 
     let payload = buildResolvedPayload(draft);
+    sendingTab.sentRequest = buildSentRequestDetail(payload);
     let res = await invoke<HttpResponsePayload>('send_http_request', { payload });
     historyEntry.lastStatus = res.status;
     historyEntry.lastDurationMs = res.duration_ms;
@@ -3215,6 +3635,7 @@ async function handleSendRequest(): Promise<void> {
       });
       btnSendEl.textContent = 'Retrying...';
       payload = buildResolvedPayload(draft);
+      sendingTab.sentRequest = buildSentRequestDetail(payload);
       res = await invoke<HttpResponsePayload>('send_http_request', { payload });
       const retryHistory: RequestDraft = {
         ...structuredClone(draft),
@@ -3229,6 +3650,20 @@ async function handleSendRequest(): Promise<void> {
     sendingTab.response = res;
     sendingTab.error = null;
     sendingTab.extractedVars = applyResponseExtractions(draft, res);
+    if (draft.postResponseScript) {
+      const postEnv = createScriptEnvAdapter();
+      const postResult = runRequestScript(draft.postResponseScript, 'test', postEnv.adapter, res);
+      postEnv.flush();
+      sendingTab.scriptLogs = [...(sendingTab.scriptLogs || []), ...postResult.logs];
+      sendingTab.scriptTests = [...(sendingTab.scriptTests || []), ...postResult.tests];
+      postResult.updatedVars.forEach((uv) => {
+        sendingTab.extractedVars.push({
+          envVar: uv.key,
+          jsonPath: '(script)',
+          value: uv.value,
+        });
+      });
+    }
     sendingTab.depsSummary = depParts.length > 0 ? `Deps: ${depParts.join(', ')}` : undefined;
     renderSidebar();
     void persistWorkspace();
@@ -4149,15 +4584,84 @@ $<HTMLButtonElement>('btn-add-extract').addEventListener('click', () => {
   renderExtractTable(currentDraft.extracts);
 });
 
+btnScriptPostEl.addEventListener('click', () => {
+  activeScriptPhase = 'post';
+  renderScriptsSection();
+});
+
+btnScriptPreEl.addEventListener('click', () => {
+  activeScriptPhase = 'pre';
+  renderScriptsSection();
+});
+
+scriptEditorEl.addEventListener('input', () => {
+  if (activeScriptPhase === 'post') {
+    currentDraft.postResponseScript = scriptEditorEl.value;
+  } else {
+    currentDraft.preRequestScript = scriptEditorEl.value;
+  }
+  syncScriptHighlight();
+  updateIndicators();
+});
+
+scriptEditorEl.addEventListener('scroll', () => {
+  scriptHighlightEl.scrollTop = scriptEditorEl.scrollTop;
+  scriptHighlightEl.scrollLeft = scriptEditorEl.scrollLeft;
+});
+
+const SCRIPT_SNIPPETS: Record<string, { phase?: 'pre' | 'post'; code: string }> = {
+  'env-set': {
+    code: `const data = res.json();\nenv.set('myVar', data.id);`,
+    phase: 'post',
+  },
+  'json-mutate': {
+    code: `const data = res.json();\n// Modify data...\nenv.set('updatedJson', JSON.stringify(data));`,
+    phase: 'post',
+  },
+  'skip-if': {
+    code: `if (env.get('alreadyDone') === 'true') {\n  console.log('Skipping request');\n  skip();\n}`,
+    phase: 'pre',
+  },
+  'test-200': {
+    code: `test('Status is 200', () => {\n  expect(res.status).to.equal(200);\n});`,
+    phase: 'post',
+  },
+};
+
+document.querySelectorAll<HTMLButtonElement>('.script-snippet-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const key = btn.getAttribute('data-snippet') || '';
+    const snippet = SCRIPT_SNIPPETS[key];
+    if (!snippet) return;
+    if (snippet.phase && snippet.phase !== activeScriptPhase) {
+      activeScriptPhase = snippet.phase;
+      renderScriptsSection();
+    }
+    const cur = scriptEditorEl.value;
+    const next = cur.trim() ? `${cur.trimEnd()}\n\n${snippet.code}` : snippet.code;
+    scriptEditorEl.value = next;
+    if (activeScriptPhase === 'post') {
+      currentDraft.postResponseScript = next;
+    } else {
+      currentDraft.preRequestScript = next;
+    }
+    syncScriptHighlight();
+    updateIndicators();
+    scriptEditorEl.focus();
+  });
+});
+
 document.querySelectorAll<HTMLButtonElement>('[data-req-tab]').forEach((btn) => {
   btn.addEventListener('click', () => {
     activeReqTab = btn.getAttribute('data-req-tab') as typeof activeReqTab;
     document.querySelectorAll('[data-req-tab]').forEach((b) => b.classList.toggle('active', b === btn));
-    (['params', 'headers', 'body', 'auth', 'extract', 'depends'] as const).forEach((t) => {
+    (['params', 'headers', 'body', 'auth', 'extract', 'depends', 'scripts'] as const).forEach((t) => {
       $(`tab-${t}`).classList.toggle('active', t === activeReqTab);
     });
     if (activeReqTab === 'depends') {
       renderDependsSection();
+    } else if (activeReqTab === 'scripts') {
+      renderScriptsSection();
     }
   });
 });
@@ -4174,8 +4678,25 @@ document.querySelectorAll<HTMLButtonElement>('[data-res-tab]').forEach((btn) => 
   btn.addEventListener('click', () => {
     activeResTab = btn.getAttribute('data-res-tab') as typeof activeResTab;
     document.querySelectorAll('[data-res-tab]').forEach((b) => b.classList.toggle('active', b === btn));
-    if (lastResponse) renderResponse();
+    const tab = getActiveTab();
+    if (lastResponse || tab.scriptSkipped || tab.sentRequest) renderResponse();
   });
+});
+
+btnCopySentUrlEl.addEventListener('click', () => {
+  const detail = getActiveTab().sentRequest;
+  if (!detail) return;
+  void navigator.clipboard.writeText(detail.url);
+  btnCopySentUrlEl.textContent = 'Copied!';
+  setTimeout(() => (btnCopySentUrlEl.textContent = 'Copy URL'), 1200);
+});
+
+btnCopySentBodyEl.addEventListener('click', () => {
+  const detail = getActiveTab().sentRequest;
+  if (!detail) return;
+  void navigator.clipboard.writeText(detail.bodyText);
+  btnCopySentBodyEl.textContent = 'Copied!';
+  setTimeout(() => (btnCopySentBodyEl.textContent = 'Copy Body'), 1200);
 });
 
 document.querySelectorAll<HTMLButtonElement>('[data-sidebar-tab]').forEach((btn) => {
@@ -6173,6 +6694,23 @@ async function runFolderSequence(): Promise<void> {
           alreadyRanIds: runnerExecutedIds,
         });
       }
+      const stepPreEnv = createScriptEnvAdapter();
+      const stepPre = step.draft.preRequestScript
+        ? runRequestScript(step.draft.preRequestScript, 'prerequest', stepPreEnv.adapter)
+        : null;
+      stepPreEnv.flush();
+      if (stepPre?.skipped) {
+        step.status = 'pass';
+        step.responseBody = '(Skipped by pre-request script)';
+        runnerExecutedIds.add(step.draft.id);
+        renderRunnerList();
+        renderRunnerSummary(Math.round(performance.now() - startedAt));
+        if (runnerSelectedIndex === i) renderRunnerDetail();
+        continue;
+      }
+      if (stepPre?.error) {
+        throw new Error(`Pre-request script error: ${stepPre.error}`);
+      }
       const payload = buildResolvedPayload(step.draft);
       const res = await invoke<HttpResponsePayload>('send_http_request', { payload });
       step.statusCode = res.status;
@@ -6181,6 +6719,18 @@ async function runFolderSequence(): Promise<void> {
       step.responseBody = res.body;
       step.isJson = res.is_json;
       step.extracted = applyResponseExtractions(step.draft, res);
+      if (step.draft.postResponseScript) {
+        const stepPostEnv = createScriptEnvAdapter();
+        const stepPost = runRequestScript(step.draft.postResponseScript, 'test', stepPostEnv.adapter, res);
+        stepPostEnv.flush();
+        stepPost.updatedVars.forEach((uv) => {
+          step.extracted = step.extracted || [];
+          step.extracted.push({ envVar: uv.key, jsonPath: '(script)', value: uv.value });
+        });
+        if (stepPost.error) {
+          throw new Error(`Post-response script error: ${stepPost.error}`);
+        }
+      }
       step.status = res.status >= 200 && res.status < 400 ? 'pass' : 'fail';
       if (step.status === 'pass') {
         runnerExecutedIds.add(step.draft.id);
