@@ -60,6 +60,7 @@
               <select id="profile-select" class="select-sm env-select" style="display:none" data-tip="Active User Profile (overrides Shared Env vars)"></select>
               <button id="btn-manage-env" class="btn-secondary btn-xs" data-tip="Manage Environments & Variables">Env</button>
             </div>
+            <button id="btn-check-updates" class="btn-ghost btn-xs update-btn" data-tip="Check for Updates">v0.6.0</button>
             <button id="btn-toggle-layout" class="btn-ghost btn-xs" data-tip="Toggle Split Layout (Vertical / Horizontal)">⬓</button>
             <div class="options-wrap">
               <button id="btn-req-options" class="btn-ghost btn-xs" data-tip="Request & Project Options (Timeout, Cookies, SSL)">
@@ -845,6 +846,46 @@ user2,u2@mail.com,Pass456,cli_2,beta.app</pre>
           <div style="display:flex; gap:8px;">
             <button id="unsaved-diff-cancel" class="btn-ghost btn-sm">Close</button>
             <button id="unsaved-diff-save" class="btn-primary btn-sm">Save Now</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Update Modal -->
+    <div id="update-modal" class="modal-backdrop" style="display:none; z-index: 160;">
+      <div class="modal-card modal-md">
+        <div class="modal-header">
+          <h3>Software Update</h3>
+          <button id="update-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body" style="gap: 10px;">
+          <div class="update-version-row">
+            <span>Current: <strong id="update-current-ver">v0.6.0</strong></span>
+            <span id="update-status-badge" class="update-status-badge">Ready</span>
+          </div>
+          <label class="qe-check">
+            <input id="update-auto-check-cb" type="checkbox" />
+            <span>Auto-check for updates on startup</span>
+          </label>
+          <div id="update-error" class="modal-error" style="display:none"></div>
+          <div id="update-notes-wrap" class="update-notes-wrap" style="display:none">
+            <div class="res-req-section-title">Release Notes</div>
+            <pre id="update-notes" class="update-notes"></pre>
+          </div>
+          <div id="update-asset-row" class="update-asset-row" style="display:none">
+            <label for="update-asset-select" style="font-size:12px; color:var(--text-muted);">Installer / Package:</label>
+            <select id="update-asset-select" class="select-sm" style="flex:1; min-width:0;"></select>
+          </div>
+        </div>
+        <div class="modal-footer" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <div style="display:flex; gap:6px;">
+            <button id="btn-update-recheck" class="btn-ghost btn-sm" type="button">Check Now</button>
+            <button id="btn-update-skip" class="btn-ghost btn-sm" type="button" style="display:none">Skip Version</button>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button id="btn-update-github" class="btn-secondary btn-sm" type="button" style="display:none">GitHub Release</button>
+            <button id="btn-update-install" class="btn-primary btn-sm" type="button" style="display:none">Download & Install</button>
+            <button id="update-modal-cancel" class="btn-ghost btn-sm" type="button">Close</button>
           </div>
         </div>
       </div>

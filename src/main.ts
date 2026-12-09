@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check, type Update } from '@tauri-apps/plugin-updater';
 import {
   generateSnippet,
   isCurlCommand,
@@ -7491,6 +7493,277 @@ $<HTMLButtonElement>('unsaved-diff-discard').addEventListener('click', async () 
   showToast('Discarded unsaved changes.');
 });
 
+// Software Updater (Manual + Auto-check)
+interface UpdateAsset {
+  name: string;
+  downloadUrl: string;
+  size: number;
+}
+
+interface UpdateCheckResult {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  assets: UpdateAsset[];
+}
+
+const UPDATE_AUTO_KEY = 'litepost_auto_check_updates';
+const UPDATE_SKIP_KEY = 'litepost_skipped_version';
+
+const btnCheckUpdatesEl = $<HTMLButtonElement>('btn-check-updates');
+const updateModalEl = $<HTMLDivElement>('update-modal');
+const updateCurrentVerEl = $<HTMLElement>('update-current-ver');
+const updateStatusBadgeEl = $<HTMLSpanElement>('update-status-badge');
+const updateAutoCheckCbEl = $<HTMLInputElement>('update-auto-check-cb');
+const updateErrorEl = $<HTMLDivElement>('update-error');
+const updateNotesWrapEl = $<HTMLDivElement>('update-notes-wrap');
+const updateNotesEl = $<HTMLPreElement>('update-notes');
+const updateAssetRowEl = $<HTMLDivElement>('update-asset-row');
+const updateAssetSelectEl = $<HTMLSelectElement>('update-asset-select');
+const btnUpdateRecheckEl = $<HTMLButtonElement>('btn-update-recheck');
+const btnUpdateSkipEl = $<HTMLButtonElement>('btn-update-skip');
+const btnUpdateGithubEl = $<HTMLButtonElement>('btn-update-github');
+const btnUpdateInstallEl = $<HTMLButtonElement>('btn-update-install');
+
+let latestUpdateResult: UpdateCheckResult | null = null;
+let pendingNativeUpdate: Update | null = null;
+let appVersionStr = '0.6.0';
+
+function isAutoCheckEnabled(): boolean {
+  return localStorage.getItem(UPDATE_AUTO_KEY) !== 'false';
+}
+
+function updateTopButtonState(res: UpdateCheckResult | null): void {
+  const skipped = localStorage.getItem(UPDATE_SKIP_KEY);
+  if (res && res.hasUpdate && res.latestVersion !== skipped) {
+    btnCheckUpdatesEl.textContent = `Update v${res.latestVersion}`;
+    btnCheckUpdatesEl.classList.add('has-update');
+    btnCheckUpdatesEl.setAttribute('data-tip', `New version v${res.latestVersion} available`);
+  } else {
+    btnCheckUpdatesEl.textContent = `v${appVersionStr}`;
+    btnCheckUpdatesEl.classList.remove('has-update');
+    btnCheckUpdatesEl.setAttribute('data-tip', 'Check for Updates');
+  }
+}
+
+function renderUpdateModalState(res: UpdateCheckResult | null, errMsg?: string): void {
+  updateCurrentVerEl.textContent = `v${appVersionStr}`;
+  updateAutoCheckCbEl.checked = isAutoCheckEnabled();
+  updateErrorEl.style.display = 'none';
+  updateNotesWrapEl.style.display = 'none';
+  updateAssetRowEl.style.display = 'none';
+  btnUpdateSkipEl.style.display = 'none';
+  btnUpdateGithubEl.style.display = 'none';
+  btnUpdateInstallEl.style.display = 'none';
+
+  if (errMsg) {
+    updateStatusBadgeEl.textContent = 'Check failed';
+    updateStatusBadgeEl.className = 'update-status-badge';
+    updateErrorEl.textContent = errMsg;
+    updateErrorEl.style.display = 'block';
+    return;
+  }
+
+  if (!res) {
+    updateStatusBadgeEl.textContent = 'Checking...';
+    updateStatusBadgeEl.className = 'update-status-badge';
+    return;
+  }
+
+  if (res.hasUpdate) {
+    updateStatusBadgeEl.textContent = `New: v${res.latestVersion}`;
+    updateStatusBadgeEl.className = 'update-status-badge available';
+    updateNotesWrapEl.style.display = 'flex';
+    updateNotesEl.textContent = res.releaseNotes.trim() || res.releaseName || `Release v${res.latestVersion}`;
+    btnUpdateSkipEl.style.display = 'inline-block';
+    btnUpdateGithubEl.style.display = 'inline-block';
+
+    updateAssetSelectEl.innerHTML = '';
+    const sortedAssets = [...res.assets].sort((a, b) => {
+      const score = (n: string) =>
+        n.endsWith('-setup.exe') ? 0 : n.endsWith('.msi') ? 1 : n.endsWith('.exe') ? 2 : 3;
+      return score(a.name.toLowerCase()) - score(b.name.toLowerCase());
+    });
+    if (sortedAssets.length > 0) {
+      sortedAssets.forEach((a) => {
+        const opt = document.createElement('option');
+        opt.value = a.downloadUrl;
+        opt.dataset.filename = a.name;
+        const mb = (a.size / (1024 * 1024)).toFixed(2);
+        opt.textContent = `${a.name} (${mb} MB)`;
+        updateAssetSelectEl.appendChild(opt);
+      });
+      updateAssetRowEl.style.display = 'flex';
+      btnUpdateInstallEl.style.display = 'inline-block';
+      btnUpdateInstallEl.textContent = pendingNativeUpdate
+        ? 'Install & Restart (Auto)'
+        : 'Download & Install';
+    } else if (pendingNativeUpdate) {
+      btnUpdateInstallEl.style.display = 'inline-block';
+      btnUpdateInstallEl.textContent = 'Install & Restart (Auto)';
+    }
+  } else {
+    updateStatusBadgeEl.textContent = 'Up to date';
+    updateStatusBadgeEl.className = 'update-status-badge latest';
+    if (res.releaseUrl) {
+      btnUpdateGithubEl.style.display = 'inline-block';
+    }
+  }
+}
+
+async function runUpdateCheck(silent: boolean): Promise<void> {
+  if (!silent) {
+    renderUpdateModalState(null);
+    btnUpdateRecheckEl.disabled = true;
+  }
+  try {
+    pendingNativeUpdate = null;
+    try {
+      const native = await check();
+      if (native) {
+        pendingNativeUpdate = native;
+      }
+    } catch {
+      // Fall back to GitHub Releases API when latest.json is missing or in dev/portable mode
+    }
+
+    const res = await invoke<UpdateCheckResult>('check_for_updates');
+    if (pendingNativeUpdate && !res.hasUpdate) {
+      res.hasUpdate = true;
+      res.latestVersion = pendingNativeUpdate.version.replace(/^v/i, '');
+      res.releaseNotes = pendingNativeUpdate.body || res.releaseNotes;
+    }
+    latestUpdateResult = res;
+    appVersionStr = res.currentVersion || appVersionStr;
+    updateTopButtonState(res);
+    if (!silent || updateModalEl.style.display !== 'none') {
+      renderUpdateModalState(res);
+    }
+  } catch (err) {
+    if (!silent) {
+      renderUpdateModalState(null, String(err));
+    }
+  } finally {
+    btnUpdateRecheckEl.disabled = false;
+  }
+}
+
+function closeUpdateModal(): void {
+  updateModalEl.style.display = 'none';
+}
+
+btnCheckUpdatesEl.addEventListener('click', () => {
+  updateModalEl.style.display = 'flex';
+  if (latestUpdateResult) {
+    renderUpdateModalState(latestUpdateResult);
+  } else {
+    void runUpdateCheck(false);
+  }
+});
+
+$<HTMLButtonElement>('update-modal-close').addEventListener('click', closeUpdateModal);
+$<HTMLButtonElement>('update-modal-cancel').addEventListener('click', closeUpdateModal);
+updateModalEl.addEventListener('click', (e) => {
+  if (e.target === updateModalEl) closeUpdateModal();
+});
+
+updateAutoCheckCbEl.addEventListener('change', () => {
+  localStorage.setItem(UPDATE_AUTO_KEY, updateAutoCheckCbEl.checked ? 'true' : 'false');
+});
+
+btnUpdateRecheckEl.addEventListener('click', () => {
+  void runUpdateCheck(false);
+});
+
+btnUpdateSkipEl.addEventListener('click', () => {
+  if (latestUpdateResult?.latestVersion) {
+    localStorage.setItem(UPDATE_SKIP_KEY, latestUpdateResult.latestVersion);
+    updateTopButtonState(latestUpdateResult);
+  }
+  closeUpdateModal();
+  showToast('Skipped update notification for this version.');
+});
+
+btnUpdateGithubEl.addEventListener('click', () => {
+  if (!latestUpdateResult?.releaseUrl) return;
+  void invoke('open_external_url', { url: latestUpdateResult.releaseUrl });
+});
+
+btnUpdateInstallEl.addEventListener('click', async () => {
+  if (pendingNativeUpdate) {
+    btnUpdateInstallEl.disabled = true;
+    btnUpdateInstallEl.textContent = 'Downloading 0%...';
+    updateErrorEl.style.display = 'none';
+    try {
+      let downloaded = 0;
+      let contentLength = 0;
+      await pendingNativeUpdate.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          contentLength = event.data.contentLength || 0;
+        } else if (event.event === 'Progress') {
+          downloaded += event.data.chunkLength;
+          if (contentLength > 0) {
+            const pct = Math.min(100, Math.round((downloaded / contentLength) * 100));
+            btnUpdateInstallEl.textContent = `Downloading ${pct}%...`;
+          } else {
+            btnUpdateInstallEl.textContent = 'Downloading...';
+          }
+        } else if (event.event === 'Finished') {
+          btnUpdateInstallEl.textContent = 'Installing & restarting...';
+        }
+      });
+      await relaunch();
+      return;
+    } catch (err) {
+      // If native auto-update fails (e.g. portable exe), show error and allow manual download fallback
+      updateErrorEl.textContent = `Auto-update failed (${String(err)}). You can still download manually below.`;
+      updateErrorEl.style.display = 'block';
+      pendingNativeUpdate = null;
+      btnUpdateInstallEl.disabled = false;
+      btnUpdateInstallEl.textContent = 'Download & Install';
+      return;
+    }
+  }
+
+  const opt = updateAssetSelectEl.selectedOptions[0];
+  const url = opt?.value;
+  const fileName = opt?.dataset.filename || 'LitePost-update.exe';
+  if (!url) return;
+
+  btnUpdateInstallEl.disabled = true;
+  btnUpdateInstallEl.textContent = 'Downloading...';
+  updateErrorEl.style.display = 'none';
+  try {
+    const savedPath = await invoke<string>('download_and_open_update', { url, fileName });
+    showToast(`✓ Downloaded & launched: ${savedPath}`);
+    closeUpdateModal();
+  } catch (err) {
+    updateErrorEl.textContent = String(err);
+    updateErrorEl.style.display = 'block';
+  } finally {
+    btnUpdateInstallEl.disabled = false;
+    btnUpdateInstallEl.textContent = 'Download & Install';
+  }
+});
+
+async function initUpdater(): Promise<void> {
+  try {
+    appVersionStr = await invoke<string>('get_app_version');
+  } catch {
+    // keep fallback version
+  }
+  updateTopButtonState(null);
+  if (isAutoCheckEnabled()) {
+    setTimeout(() => {
+      void runUpdateCheck(true);
+    }, 3000);
+  }
+}
+
 // Init
 applySplitLayout(localStorage.getItem('litepost_layout') === 'horizontal');
 attachEnvVarInteraction(reqUrlEl);
@@ -7503,3 +7776,4 @@ loadDraftIntoUi(getActiveTab().draft);
 renderProjectAndEnvSelectors();
 renderRequestTabs();
 void loadWorkspace();
+void initUpdater();

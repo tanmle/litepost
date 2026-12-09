@@ -41,6 +41,9 @@ jobs:
         run: npm ci
 
       - name: Build Tauri app (portable + installers)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build
 
       - name: Prepare portable executable
@@ -111,6 +114,37 @@ jobs:
 
           $lines -join "`n" | Out-File -FilePath "release_notes.md" -Encoding utf8
 
+      - name: Generate updater latest.json
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $sigFile = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $sigFile) {
+            $sigFile = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if ($sigFile) {
+            $assetName = $sigFile.Name -replace '\.sig$', ''
+            $signature = (Get-Content $sigFile.FullName -Raw).Trim()
+            $notes = (Get-Content "release_notes.md" -Raw).Trim()
+            $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $downloadUrl = "${{ github.server_url }}/${{ github.repository }}/releases/download/$tag/$assetName"
+            $manifest = [ordered]@{
+              version = $tag
+              notes = $notes
+              pub_date = $pubDate
+              platforms = @{
+                "windows-x86_64" = @{
+                  signature = $signature
+                  url = $downloadUrl
+                }
+              }
+            }
+            $manifest | ConvertTo-Json -Depth 5 | Out-File -FilePath "latest.json" -Encoding utf8
+            Write-Host "Generated latest.json for $assetName"
+          } else {
+            Write-Warning "No .sig file found (is TAURI_SIGNING_PRIVATE_KEY configured?). Skipping latest.json."
+          }
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -120,4 +154,7 @@ jobs:
           files: |
             src-tauri/target/release/LitePost-windows-x64-portable.exe
             src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.sig
             src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/msi/*.sig
+            latest*.json
