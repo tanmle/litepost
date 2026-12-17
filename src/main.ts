@@ -1,7 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
+
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+';
+
+function isModKey(e: KeyboardEvent | MouseEvent): boolean {
+  return IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
 import {
   generateSnippet,
   isCurlCommand,
@@ -489,7 +497,7 @@ function renderRequestTabs(): void {
     const closeBtn = document.createElement('button');
     closeBtn.className = 'req-tab-close';
     closeBtn.textContent = '×';
-    closeBtn.title = 'Close Tab (Ctrl+W)';
+    closeBtn.title = `Close Tab (${MOD_LABEL}W)`;
     closeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       closeTab(tab.tabId);
@@ -534,7 +542,7 @@ function renderRequestTabs(): void {
   const addBtn = document.createElement('button');
   addBtn.className = 'req-tab-add';
   addBtn.textContent = '+';
-  addBtn.title = 'New Request Tab (Ctrl+N)';
+  addBtn.title = `New Request Tab (${MOD_LABEL}N)`;
   addBtn.addEventListener('click', () => createNewTab());
   requestTabsBarEl.appendChild(addBtn);
 }
@@ -1244,7 +1252,7 @@ function attachEnvVarInteraction(inputEl: HTMLInputElement | HTMLTextAreaElement
     const varName = span?.getAttribute('data-env-var');
     if (varName) {
       showEnvTooltip(varName, e.clientX, e.clientY);
-      el.style.cursor = e.ctrlKey ? 'pointer' : 'text';
+      el.style.cursor = isModKey(e) ? 'pointer' : 'text';
     } else {
       hideEnvTooltip();
       el.style.cursor = 'text';
@@ -1257,7 +1265,7 @@ function attachEnvVarInteraction(inputEl: HTMLInputElement | HTMLTextAreaElement
   });
 
   el.addEventListener('mousedown', (e) => {
-    if (!e.ctrlKey) return;
+    if (!isModKey(e)) return;
     const span = getEnvVarSpanAtPoint(el, e.clientX, e.clientY);
     const varName = span?.getAttribute('data-env-var');
     if (varName) {
@@ -1363,6 +1371,76 @@ function highlightJs(code: string): string {
   );
 }
 
+const KEYCHAIN_PLACEHOLDER = '__KEYCHAIN__';
+const USE_KEYCHAIN_KEY = 'litepost_use_keychain';
+
+function isKeychainEnabled(): boolean {
+  return localStorage.getItem(USE_KEYCHAIN_KEY) !== 'false';
+}
+
+function makeKeychainAccount(
+  projectId: string,
+  envId: string,
+  profileId: string | null,
+  varKey: string
+): string {
+  return `${projectId}:${envId}:${profileId || 'base'}:${varKey.trim()}`;
+}
+
+async function dehydrateSecretsForSave(data: WorkspaceData): Promise<WorkspaceData> {
+  if (!isKeychainEnabled()) return data;
+  const cloned = structuredClone(data);
+  for (const proj of cloned.projects || []) {
+    for (const env of proj.environments || []) {
+      const lists: Array<{ profileId: string | null; vars: KeyValueRow[] }> = [
+        { profileId: null, vars: env.variables || [] },
+        ...(env.profiles || []).map((p) => ({ profileId: p.id, vars: p.variables || [] })),
+      ];
+      for (const list of lists) {
+        for (const row of list.vars) {
+          if (row.isSecret && row.key.trim() && row.value && row.value !== KEYCHAIN_PLACEHOLDER) {
+            const account = makeKeychainAccount(proj.id, env.id, list.profileId, row.key);
+            try {
+              await invoke('save_secret', { account, secret: row.value });
+              row.value = KEYCHAIN_PLACEHOLDER;
+            } catch {
+              // Keep in workspace if OS keychain is unavailable
+            }
+          }
+        }
+      }
+    }
+  }
+  return cloned;
+}
+
+async function hydrateSecretsOnLoad(data: WorkspaceData): Promise<void> {
+  if (!isKeychainEnabled()) return;
+  for (const proj of data.projects || []) {
+    for (const env of proj.environments || []) {
+      const lists: Array<{ profileId: string | null; vars: KeyValueRow[] }> = [
+        { profileId: null, vars: env.variables || [] },
+        ...(env.profiles || []).map((p) => ({ profileId: p.id, vars: p.variables || [] })),
+      ];
+      for (const list of lists) {
+        for (const row of list.vars) {
+          if (row.isSecret && row.key.trim() && row.value === KEYCHAIN_PLACEHOLDER) {
+            const account = makeKeychainAccount(proj.id, env.id, list.profileId, row.key);
+            try {
+              const secret = await invoke<string | null>('get_secret', { account });
+              if (secret !== null) {
+                row.value = secret;
+              }
+            } catch {
+              // Leave placeholder if keychain read fails
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 async function persistWorkspace(): Promise<void> {
   try {
     if (workspace.projects.length > 0) {
@@ -1379,7 +1457,8 @@ async function persistWorkspace(): Promise<void> {
         }
       });
     }
-    await invoke('save_workspace_data', { data: workspace });
+    const payload = await dehydrateSecretsForSave(workspace);
+    await invoke('save_workspace_data', { data: payload });
   } catch (err) {
     console.error('Failed to save workspace:', err);
   }
@@ -1389,6 +1468,7 @@ async function loadWorkspace(): Promise<void> {
   try {
     const data = await invoke<WorkspaceData>('load_workspace_data');
     if (Array.isArray(data.projects) && data.projects.length > 0) {
+      await hydrateSecretsOnLoad(data);
       workspace = {
         activeProjectId: data.activeProjectId || data.projects[0].id,
         projects: data.projects,
@@ -2615,7 +2695,7 @@ function renderSidebar(): void {
   if (sortedFolders.length === 0 && rootItems.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'sidebar-empty';
-    empty.textContent = 'No saved requests in this project. Click Save (Ctrl+S).';
+    empty.textContent = `No saved requests in this project. Click Save (${MOD_LABEL}S).`;
     sidebarListEl.appendChild(empty);
     return;
   }
@@ -5750,22 +5830,148 @@ function openSidebarContextMenu(
   sbContextMenuEl.style.top = `${Math.max(6, top)}px`;
 }
 
-// Command Palette (Ctrl+K)
-let cmdFiltered: RequestDraft[] = [];
+// Command Palette (Ctrl+K / Cmd+K)
+type CmdPaletteEntry =
+  | { kind: 'request'; draft: RequestDraft }
+  | { kind: 'action'; label: string; sub: string; tag: string; run: () => void };
+
+let cmdFiltered: CmdPaletteEntry[] = [];
 let cmdSelectedIdx = 0;
+
+function buildCommandPaletteActions(): CmdPaletteEntry[] {
+  const proj = getActiveProject();
+  const actions: CmdPaletteEntry[] = [
+    {
+      kind: 'action',
+      tag: 'ACTION',
+      label: 'New Request Tab',
+      sub: `${MOD_LABEL}N`,
+      run: () => createNewTab(),
+    },
+    {
+      kind: 'action',
+      tag: 'ACTION',
+      label: 'Copy Active Request as cURL',
+      sub: 'Generate cURL from current tab',
+      run: () => {
+        const snippet = generateSnippet(collectCurrentDraft(), 'curl');
+        void navigator.clipboard.writeText(snippet);
+        showToast('✓ Copied active request as cURL.');
+      },
+    },
+    {
+      kind: 'action',
+      tag: 'ACTION',
+      label: 'Import cURL from Clipboard',
+      sub: `${MOD_LABEL}Shift+V`,
+      run: () => {
+        void importCurlFromClipboardInteractive();
+      },
+    },
+    {
+      kind: 'action',
+      tag: 'ACTION',
+      label: 'Workspace Sync & OS Keychain',
+      sub: 'Configure iCloud/Git sync folder & Keychain secrets',
+      run: () => {
+        void openSyncModal();
+      },
+    },
+    {
+      kind: 'action',
+      tag: 'ACTION',
+      label: 'Check for Updates',
+      sub: `Current: v${appVersionStr}`,
+      run: () => btnCheckUpdatesEl.click(),
+    },
+  ];
+
+  proj.environments.forEach((env) => {
+    actions.push({
+      kind: 'action',
+      tag: 'ENV',
+      label: `Switch Environment: ${env.name}`,
+      sub: env.id === proj.activeEnvId ? 'Currently active' : `${env.variables.length} variables`,
+      run: () => {
+        proj.activeEnvId = env.id;
+        renderProjectAndEnvSelectors();
+        refreshAllHighlights();
+        void persistWorkspace();
+        showToast(`Environment: ${env.name}`);
+      },
+    });
+    if (env.id === proj.activeEnvId && env.profiles) {
+      env.profiles.forEach((p) => {
+        actions.push({
+          kind: 'action',
+          tag: 'PROFILE',
+          label: `Switch Profile: ${p.name}`,
+          sub: p.id === env.activeProfileId ? 'Currently active' : env.name,
+          run: () => {
+            env.activeProfileId = p.id;
+            renderProjectAndEnvSelectors();
+            refreshAllHighlights();
+            void persistWorkspace();
+            showToast(`Profile: ${p.name}`);
+          },
+        });
+      });
+    }
+  });
+
+  const folders = Array.from(
+    new Set([...(proj.folders || []), ...proj.saved.map((s) => s.folder || '').filter(Boolean)])
+  );
+  folders.forEach((f) => {
+    actions.push({
+      kind: 'action',
+      tag: 'RUN',
+      label: `Run Folder: ${f}`,
+      sub: 'Open Folder Runner',
+      run: () => openFolderRunner(f),
+    });
+  });
+
+  return actions;
+}
 
 function renderCommandPalette(): void {
   const proj = getActiveProject();
-  const q = cmdInputEl.value.trim().toLowerCase();
-  cmdFiltered = q
-    ? proj.saved.filter(
-        (item) =>
-          (item.name || '').toLowerCase().includes(q) ||
-          item.url.toLowerCase().includes(q) ||
-          item.method.toLowerCase().includes(q) ||
-          (item.folder || '').toLowerCase().includes(q)
+  const rawQ = cmdInputEl.value.trim();
+  const isCommandMode = rawQ.startsWith('>');
+  const q = (isCommandMode ? rawQ.slice(1) : rawQ).trim().toLowerCase();
+
+  const actions = buildCommandPaletteActions();
+  const matchedActions = q
+    ? actions.filter(
+        (a) =>
+          a.kind === 'action' &&
+          (a.label.toLowerCase().includes(q) ||
+            a.sub.toLowerCase().includes(q) ||
+            a.tag.toLowerCase().includes(q))
       )
-    : proj.saved.slice(0, 30);
+    : isCommandMode
+      ? actions
+      : [];
+
+  const matchedRequests: CmdPaletteEntry[] = isCommandMode
+    ? []
+    : (q
+        ? proj.saved.filter(
+            (item) =>
+              (item.name || '').toLowerCase().includes(q) ||
+              item.url.toLowerCase().includes(q) ||
+              item.method.toLowerCase().includes(q) ||
+              (item.folder || '').toLowerCase().includes(q)
+          )
+        : proj.saved.slice(0, 30)
+      ).map((draft) => ({ kind: 'request', draft }));
+
+  cmdFiltered = isCommandMode
+    ? matchedActions
+    : q
+      ? [...matchedRequests, ...matchedActions]
+      : [...matchedRequests, ...actions.slice(0, 4)];
 
   if (cmdSelectedIdx >= cmdFiltered.length) cmdSelectedIdx = 0;
   cmdListEl.innerHTML = '';
@@ -5773,44 +5979,70 @@ function renderCommandPalette(): void {
   if (cmdFiltered.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'sidebar-empty';
-    empty.textContent = 'No matching saved requests.';
+    empty.textContent = isCommandMode ? 'No matching commands.' : 'No matching saved requests or commands.';
     cmdListEl.appendChild(empty);
     return;
   }
 
-  cmdFiltered.forEach((item, idx) => {
+  cmdFiltered.forEach((entry, idx) => {
     const row = document.createElement('div');
     row.className = `cmd-item${idx === cmdSelectedIdx ? ' active' : ''}`;
 
-    const m = document.createElement('span');
-    m.className = `method-tag method-${item.method}`;
-    m.textContent = item.method;
+    if (entry.kind === 'request') {
+      const item = entry.draft;
+      const m = document.createElement('span');
+      m.className = `method-tag method-${item.method}`;
+      m.textContent = item.method;
 
-    const info = document.createElement('div');
-    info.className = 'sidebar-item-info';
+      const info = document.createElement('div');
+      info.className = 'sidebar-item-info';
 
-    const t = document.createElement('div');
-    t.className = 'sidebar-item-title';
-    t.textContent = item.name || item.url || 'Untitled';
+      const t = document.createElement('div');
+      t.className = 'sidebar-item-title';
+      t.textContent = item.name || item.url || 'Untitled';
 
-    const u = document.createElement('div');
-    u.className = 'sidebar-item-url';
-    u.textContent = item.url;
+      const u = document.createElement('div');
+      u.className = 'sidebar-item-url';
+      u.textContent = item.url;
 
-    info.append(t, u);
-    row.append(m, info);
+      info.append(t, u);
+      row.append(m, info);
 
-    if (item.folder) {
-      const fTag = document.createElement('span');
-      fTag.className = 'cmd-folder-tag';
-      fTag.textContent = item.folder;
-      row.appendChild(fTag);
+      if (item.folder) {
+        const fTag = document.createElement('span');
+        fTag.className = 'cmd-folder-tag';
+        fTag.textContent = item.folder;
+        row.appendChild(fTag);
+      }
+
+      row.addEventListener('click', () => {
+        closeCommandPalette();
+        openDraftInTab(item);
+      });
+    } else {
+      const m = document.createElement('span');
+      m.className = 'method-tag method-GET';
+      m.textContent = entry.tag;
+
+      const info = document.createElement('div');
+      info.className = 'sidebar-item-info';
+
+      const t = document.createElement('div');
+      t.className = 'sidebar-item-title';
+      t.textContent = entry.label;
+
+      const u = document.createElement('div');
+      u.className = 'sidebar-item-url';
+      u.textContent = entry.sub;
+
+      info.append(t, u);
+      row.append(m, info);
+
+      row.addEventListener('click', () => {
+        closeCommandPalette();
+        entry.run();
+      });
     }
-
-    row.addEventListener('click', () => {
-      closeCommandPalette();
-      openDraftInTab(item);
-    });
     cmdListEl.appendChild(row);
   });
 
@@ -5852,7 +6084,11 @@ cmdInputEl.addEventListener('keydown', (e) => {
     const target = cmdFiltered[cmdSelectedIdx];
     if (target) {
       closeCommandPalette();
-      openDraftInTab(target);
+      if (target.kind === 'request') {
+        openDraftInTab(target.draft);
+      } else {
+        target.run();
+      }
     }
   } else if (e.key === 'Escape') {
     e.preventDefault();
@@ -5879,13 +6115,19 @@ window.addEventListener('keydown', (e) => {
     replaceModalEl.style.display !== 'none' ||
     dedupeModalEl.style.display !== 'none' ||
     unsavedDiffModalEl.style.display !== 'none' ||
-    importProfilesModalEl.style.display !== 'none'
+    importProfilesModalEl.style.display !== 'none' ||
+    updateModalEl.style.display !== 'none' ||
+    syncModalEl.style.display !== 'none'
   ) {
     if (e.key === 'Escape' && acState) {
       hideAutocomplete();
       return;
     }
-    if (e.key === 'Escape' && importProfilesModalEl.style.display !== 'none') {
+    if (e.key === 'Escape' && updateModalEl.style.display !== 'none') {
+      closeUpdateModal();
+    } else if (e.key === 'Escape' && syncModalEl.style.display !== 'none') {
+      closeSyncModal();
+    } else if (e.key === 'Escape' && importProfilesModalEl.style.display !== 'none') {
       closeImportProfilesModal();
     } else if (e.key === 'Escape' && envModalEl.style.display !== 'none') {
       closeEnvModal();
@@ -5914,24 +6156,37 @@ window.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if (e.ctrlKey && e.key === 'Enter') {
+  if (isModKey(e) && e.key === 'Enter') {
     e.preventDefault();
     void handleSendRequest();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 's') {
+  } else if (isModKey(e) && e.key.toLowerCase() === 's') {
     e.preventDefault();
     void handleSaveRequest();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'n') {
+  } else if (isModKey(e) && e.key.toLowerCase() === 'n') {
     e.preventDefault();
     createNewTab();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+  } else if (isModKey(e) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openCommandPalette();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+  } else if (isModKey(e) && e.key.toLowerCase() === 'f') {
     e.preventDefault();
     openResponseSearch();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'w') {
+  } else if (isModKey(e) && e.key.toLowerCase() === 'w') {
     e.preventDefault();
     closeTab(getActiveTab().tabId);
+  } else if (isModKey(e) && e.shiftKey && e.key.toLowerCase() === 'v') {
+    e.preventDefault();
+    void importCurlFromClipboardInteractive();
+  } else if (isModKey(e) && /^[1-9]$/.test(e.key)) {
+    e.preventDefault();
+    const store = getProjectTabStore(getActiveProject().id);
+    const idx = Number(e.key) - 1;
+    if (store.tabs[idx]) {
+      switchToTab(store.tabs[idx].tabId);
+    }
+  } else if (isModKey(e) && e.shiftKey && (e.key === '[' || e.key === ']')) {
+    e.preventDefault();
+    stepActiveTab(e.key === ']' ? 1 : -1);
   }
 });
 
@@ -7764,7 +8019,193 @@ async function initUpdater(): Promise<void> {
   }
 }
 
+function stepActiveTab(delta: number): void {
+  const store = getProjectTabStore(getActiveProject().id);
+  if (store.tabs.length <= 1) return;
+  const curIdx = store.tabs.findIndex((t) => t.tabId === store.activeTabId);
+  const nextIdx = (curIdx + delta + store.tabs.length) % store.tabs.length;
+  switchToTab(store.tabs[nextIdx].tabId);
+}
+
+// Mouse back/forward buttons for tab switching
+window.addEventListener('mouseup', (e) => {
+  if (e.button === 3) {
+    e.preventDefault();
+    stepActiveTab(-1);
+  } else if (e.button === 4) {
+    e.preventDefault();
+    stepActiveTab(1);
+  }
+});
+
+// Smart Clipboard cURL Detection
+const clipboardBannerEl = $<HTMLDivElement>('clipboard-curl-banner');
+const clipboardCurlTextEl = $<HTMLSpanElement>('clipboard-curl-text');
+let detectedClipboardCurl = '';
+let dismissedClipboardCurl = '';
+
+function hideClipboardBanner(): void {
+  clipboardBannerEl.style.display = 'none';
+}
+
+function importCurlIntoNewTab(rawCurl: string): void {
+  const parsed = parseCurlToDraft(rawCurl, uid);
+  openDraftInTab({
+    ...createEmptyDraft(),
+    ...parsed,
+    id: uid(),
+    updatedAt: Date.now(),
+  });
+  showToast('✓ Imported cURL into new tab.');
+}
+
+async function importCurlFromClipboardInteractive(): Promise<void> {
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!text || !isCurlCommand(text)) {
+      showToast('Clipboard does not contain a cURL command.');
+      return;
+    }
+    importCurlIntoNewTab(text);
+    dismissedClipboardCurl = text;
+    hideClipboardBanner();
+  } catch {
+    showToast('Unable to read clipboard.');
+  }
+}
+
+async function checkClipboardForCurl(): Promise<void> {
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!text || text === dismissedClipboardCurl || !isCurlCommand(text)) {
+      return;
+    }
+    detectedClipboardCurl = text;
+    const preview = text.replace(/\s+/g, ' ').slice(0, 56);
+    clipboardCurlTextEl.textContent = `cURL detected: ${preview}${text.length > 56 ? '...' : ''}`;
+    clipboardBannerEl.style.display = 'flex';
+  } catch {
+    // Clipboard permission denied or empty; ignore silently
+  }
+}
+
+$<HTMLButtonElement>('btn-clipboard-curl-import').addEventListener('click', () => {
+  if (detectedClipboardCurl) {
+    importCurlIntoNewTab(detectedClipboardCurl);
+    dismissedClipboardCurl = detectedClipboardCurl;
+  }
+  hideClipboardBanner();
+});
+
+$<HTMLButtonElement>('btn-clipboard-curl-dismiss').addEventListener('click', () => {
+  dismissedClipboardCurl = detectedClipboardCurl;
+  hideClipboardBanner();
+});
+
+window.addEventListener('focus', () => {
+  void checkClipboardForCurl();
+});
+
+// Workspace Sync & OS Keychain Modal
+interface WorkspaceLocationInfo {
+  currentPath: string;
+  customDir?: string | null;
+  defaultDir: string;
+}
+
+const syncModalEl = $<HTMLDivElement>('sync-modal');
+const syncCurrentPathEl = $<HTMLDivElement>('sync-current-path');
+const syncKeychainCbEl = $<HTMLInputElement>('sync-keychain-cb');
+const syncErrorEl = $<HTMLDivElement>('sync-error');
+
+function closeSyncModal(): void {
+  syncModalEl.style.display = 'none';
+}
+
+async function refreshSyncModal(): Promise<void> {
+  syncErrorEl.style.display = 'none';
+  syncKeychainCbEl.checked = isKeychainEnabled();
+  try {
+    const info = await invoke<WorkspaceLocationInfo>('get_workspace_location');
+    syncCurrentPathEl.textContent = info.currentPath;
+  } catch (err) {
+    syncErrorEl.textContent = String(err);
+    syncErrorEl.style.display = 'block';
+  }
+}
+
+async function openSyncModal(): Promise<void> {
+  optionsPopoverEl.style.display = 'none';
+  syncModalEl.style.display = 'flex';
+  await refreshSyncModal();
+}
+
+$<HTMLButtonElement>('btn-open-sync').addEventListener('click', () => {
+  void openSyncModal();
+});
+$<HTMLButtonElement>('sync-modal-close').addEventListener('click', closeSyncModal);
+$<HTMLButtonElement>('sync-modal-cancel').addEventListener('click', closeSyncModal);
+syncModalEl.addEventListener('click', (e) => {
+  if (e.target === syncModalEl) closeSyncModal();
+});
+
+syncKeychainCbEl.addEventListener('change', () => {
+  localStorage.setItem(USE_KEYCHAIN_KEY, syncKeychainCbEl.checked ? 'true' : 'false');
+  void persistWorkspace();
+  showToast(
+    syncKeychainCbEl.checked
+      ? '✓ Secret variables will be stored in OS Keychain.'
+      : 'OS Keychain masking disabled.'
+  );
+});
+
+$<HTMLButtonElement>('btn-sync-choose-dir').addEventListener('click', async () => {
+  syncErrorEl.style.display = 'none';
+  try {
+    const selected = await openDialog({ directory: true, multiple: false, title: 'Choose Workspace Sync Folder' });
+    if (!selected || typeof selected !== 'string') return;
+    await invoke<WorkspaceLocationInfo>('set_workspace_dir', { customDir: selected });
+    await persistWorkspace();
+    await refreshSyncModal();
+    showToast(`✓ Workspace synced to: ${selected}`);
+  } catch (err) {
+    syncErrorEl.textContent = String(err);
+    syncErrorEl.style.display = 'block';
+  }
+});
+
+$<HTMLButtonElement>('btn-sync-reset-dir').addEventListener('click', async () => {
+  syncErrorEl.style.display = 'none';
+  try {
+    await invoke<WorkspaceLocationInfo>('set_workspace_dir', { customDir: null });
+    await persistWorkspace();
+    await refreshSyncModal();
+    showToast('✓ Workspace path reset to default.');
+  } catch (err) {
+    syncErrorEl.textContent = String(err);
+    syncErrorEl.style.display = 'block';
+  }
+});
+
+function initPlatformExperience(): void {
+  if (!IS_MAC) return;
+  document.body.classList.add('is-macos');
+  document.querySelectorAll<HTMLElement>('[data-tip]').forEach((el) => {
+    const v = el.getAttribute('data-tip');
+    if (v && v.includes('Ctrl+')) el.setAttribute('data-tip', v.replace(/Ctrl\+/g, '⌘'));
+  });
+  document.querySelectorAll<HTMLElement>('[title]').forEach((el) => {
+    const v = el.getAttribute('title');
+    if (v && v.includes('Ctrl+')) el.setAttribute('title', v.replace(/Ctrl\+/g, '⌘'));
+  });
+  document.querySelectorAll<HTMLInputElement>('input[placeholder]').forEach((el) => {
+    const v = el.getAttribute('placeholder');
+    if (v && v.includes('Ctrl+')) el.setAttribute('placeholder', v.replace(/Ctrl\+/g, '⌘'));
+  });
+}
+
 // Init
+initPlatformExperience();
 applySplitLayout(localStorage.getItem('litepost_layout') === 'horizontal');
 attachEnvVarInteraction(reqUrlEl);
 attachEnvVarInteraction(bodyEditorEl);

@@ -16,7 +16,21 @@ pub struct WorkspaceData {
     pub saved: Vec<serde_json::Value>,
 }
 
-fn workspace_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StorageConfig {
+    custom_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLocationInfo {
+    pub current_path: String,
+    pub custom_dir: Option<String>,
+    pub default_dir: String,
+}
+
+fn default_app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_data_dir()
@@ -25,7 +39,70 @@ fn workspace_file_path(app: &AppHandle) -> Result<PathBuf, String> {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create app data directory: {}", e))?;
     }
+    Ok(dir)
+}
+
+fn storage_config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(default_app_data_dir(app)?.join("storage-config.json"))
+}
+
+fn read_storage_config(app: &AppHandle) -> StorageConfig {
+    let Ok(cfg_path) = storage_config_path(app) else {
+        return StorageConfig::default();
+    };
+    if !cfg_path.exists() {
+        return StorageConfig::default();
+    }
+    fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StorageConfig>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn workspace_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let cfg = read_storage_config(app);
+    let dir = if let Some(custom) = cfg.custom_dir.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(custom.trim());
+        if !p.exists() {
+            fs::create_dir_all(&p)
+                .map_err(|e| format!("Failed to create custom workspace directory: {}", e))?;
+        }
+        p
+    } else {
+        default_app_data_dir(app)?
+    };
     Ok(dir.join("workspace.json"))
+}
+
+#[tauri::command]
+pub fn get_workspace_location(app: AppHandle) -> Result<WorkspaceLocationInfo, String> {
+    let default_dir = default_app_data_dir(&app)?.to_string_lossy().to_string();
+    let cfg = read_storage_config(&app);
+    let current_path = workspace_file_path(&app)?.to_string_lossy().to_string();
+    Ok(WorkspaceLocationInfo {
+        current_path,
+        custom_dir: cfg.custom_dir,
+        default_dir,
+    })
+}
+
+#[tauri::command]
+pub fn set_workspace_dir(app: AppHandle, custom_dir: Option<String>) -> Result<WorkspaceLocationInfo, String> {
+    let clean = custom_dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(ref d) = clean {
+        let p = PathBuf::from(d);
+        if !p.exists() {
+            fs::create_dir_all(&p)
+                .map_err(|e| format!("Failed to create directory {}: {}", d, e))?;
+        }
+    }
+    let cfg = StorageConfig { custom_dir: clean };
+    let cfg_path = storage_config_path(&app)?;
+    let serialized = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| format!("Failed to serialize storage config: {}", e))?;
+    fs::write(&cfg_path, serialized)
+        .map_err(|e| format!("Failed to write storage config: {}", e))?;
+    get_workspace_location(app)
 }
 
 #[tauri::command]

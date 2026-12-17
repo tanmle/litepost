@@ -10,7 +10,7 @@
   <body>
     <div id="app" class="app-shell">
       <aside class="sidebar">
-        <div class="sidebar-header">
+        <div class="sidebar-header" data-tauri-drag-region>
           <div class="brand">
             <span class="brand-dot"></span>
             <span>LitePost</span>
@@ -52,7 +52,7 @@
       </aside>
 
       <main class="workspace">
-        <div class="workspace-top-bar">
+        <div class="workspace-top-bar" data-tauri-drag-region>
           <div id="request-tabs-bar" class="request-tabs-bar"></div>
           <div class="workspace-top-tools">
             <div class="env-bar" data-tip="Active Environment & User Profile for {{var}}">
@@ -84,6 +84,10 @@
                 <div class="opt-row">
                   <span class="opt-label">SSL Verify</span>
                   <button id="btn-ssl" class="btn-secondary btn-xs" data-tip="Toggle Ignore SSL for self-signed localhost/LAN certs">SSL: On</button>
+                </div>
+                <div class="opt-row">
+                  <span class="opt-label">Sync & Keys</span>
+                  <button id="btn-open-sync" class="btn-secondary btn-xs" data-tip="Custom Workspace Folder (iCloud/Git) & OS Keychain">Configure...</button>
                 </div>
               </div>
             </div>
@@ -887,6 +891,43 @@ user2,u2@mail.com,Pass456,cli_2,beta.app</pre>
             <button id="btn-update-install" class="btn-primary btn-sm" type="button" style="display:none">Download & Install</button>
             <button id="update-modal-cancel" class="btn-ghost btn-sm" type="button">Close</button>
           </div>
+        </div>
+      </div>
+    </div>
+    <!-- Smart Clipboard cURL Banner -->
+    <div id="clipboard-curl-banner" class="clipboard-banner" style="display:none">
+      <span id="clipboard-curl-text" class="clipboard-banner-text">cURL command detected in clipboard</span>
+      <div style="display:flex; gap:6px;">
+        <button id="btn-clipboard-curl-import" class="btn-primary btn-xs" type="button">Import to New Tab</button>
+        <button id="btn-clipboard-curl-dismiss" class="btn-ghost btn-xs" type="button">×</button>
+      </div>
+    </div>
+
+    <!-- Workspace Sync & Keychain Modal -->
+    <div id="sync-modal" class="modal-backdrop" style="display:none; z-index: 160;">
+      <div class="modal-card modal-md">
+        <div class="modal-header">
+          <h3>Workspace Sync & Keychain</h3>
+          <button id="sync-modal-close" class="btn-ghost btn-xs">×</button>
+        </div>
+        <div class="modal-body" style="gap: 10px;">
+          <div class="extract-hint">
+            Point <code>workspace.json</code> to an iCloud Drive, Dropbox, or Git folder to sync collections across Mac & Windows. Secret variables are stored in your OS Keychain.
+          </div>
+          <div class="res-req-section-title">Current Workspace File</div>
+          <div id="sync-current-path" class="update-version-row" style="font-family:var(--mono); font-size:11.5px; word-break:break-all;"></div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="btn-sync-choose-dir" class="btn-secondary btn-sm" type="button">Choose Sync Folder...</button>
+            <button id="btn-sync-reset-dir" class="btn-ghost btn-sm" type="button">Reset to Default</button>
+          </div>
+          <label class="qe-check" style="margin-top:4px;">
+            <input id="sync-keychain-cb" type="checkbox" />
+            <span>Store <code>isSecret</code> env variable values in OS Keychain (masked as <code>__KEYCHAIN__</code> in <code>workspace.json</code>)</span>
+          </label>
+          <div id="sync-error" class="modal-error" style="display:none"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="sync-modal-cancel" class="btn-ghost btn-sm" type="button">Close</button>
         </div>
       </div>
     </div>
